@@ -1380,3 +1380,171 @@ async fn a_claim_whose_worker_left_while_it_queued_claims_nothing() {
     let (state_now, attempts, ..) = state(&db, &id).await;
     assert_eq!((state_now.as_str(), attempts), ("pending", 0));
 }
+
+// ── DSK-10: bulk work waits while the disk is low ───────────────────────────
+
+mod disk_guard {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::db::disk::{DiskGuard, RESUME_MARGIN};
+    use crate::jobs::ladder::order;
+    use crate::jobs::{kinds, priority};
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn guarded(db: &Db, guard: &DiskGuard) -> Scheduler {
+        sched(db).with_disk_guard(guard.clone())
+    }
+
+    /// One row per kind at its producers' priority, plus `archive:match` at
+    /// every priority it is queued at. Returns `(label, id)` pairs.
+    async fn seed(s: &Scheduler) -> Vec<(String, String)> {
+        let p = json!({"puuid": "p", "platform": "na1"});
+        let m = |n: u32| json!({"matchId": format!("NA1_{n}")});
+        let mut rows: Vec<(String, NewJob)> = Vec::new();
+        for kind in kinds::ALL {
+            let (priority, payload) = match *kind {
+                kinds::POLL_LIVE | kinds::POLL_RANK | kinds::POLL_MATCHES => (priority::POLL, p.clone()),
+                kinds::ARCHIVE_MATCH => (priority::INTERACTIVE, m(1)),
+                kinds::BACKFILL_PLAYER => (priority::BACKFILL, p.clone()),
+                kinds::LADDER_CRAWL => (order::CRAWL, json!({})),
+                kinds::LADDER_APEX => (order::APEX, json!({"platform": "na1", "tier": "MASTER"})),
+                kinds::LADDER_WALK => (order::WALK, json!({"platform": "na1", "tier": "DIAMOND"})),
+                kinds::LADDER_COLLECT => (order::COLLECT, p.clone()),
+                kinds::LADDER_ARCHIVE => (order::ARCHIVE, json!({})),
+                kinds::RANKS_LOOKUP => (order::RANKS, p.clone()),
+                kinds::NAMES_BACKFILL => (priority::BACKFILL, json!({})),
+                kinds::TIMELINES_BACKFILL => (priority::TIMELINE_BACKFILL, json!({"region": "americas"})),
+                _ => (priority::MAINTENANCE, json!({})),
+            };
+            rows.push((kind.to_string(), NewJob::new(kind, priority, payload)));
+        }
+        for (label, prio, n) in [
+            ("archive:match depth", priority::ARCHIVE_DEPTH + 3, 2),
+            ("archive:match crawl", order::MATCH, 3),
+            ("archive:match catch-up", priority::CATCH_UP, 4),
+        ] {
+            rows.push((label.into(), NewJob::new(kinds::ARCHIVE_MATCH, prio, m(n))));
+        }
+        let mut ids = Vec::new();
+        for (label, job) in rows {
+            ids.push((label, s.enqueue(job).await.unwrap().id));
+        }
+        ids
+    }
+
+    async fn claim_all(s: &Scheduler) -> BTreeSet<String> {
+        let mut got = BTreeSet::new();
+        while let Some(job) = s.claim(i64::MAX).await.unwrap() {
+            got.insert(job.id);
+        }
+        got
+    }
+
+    /// Where a new kind gets classified: anything not named here keeps running.
+    const PAUSED: &[&str] = &[
+        kinds::LADDER_COLLECT,
+        kinds::LADDER_ARCHIVE,
+        kinds::RANKS_LOOKUP,
+        kinds::TIMELINES_BACKFILL,
+        "archive:match crawl",
+        "archive:match catch-up",
+    ];
+
+    #[tokio::test]
+    async fn a_low_disk_pauses_bulk_kinds_and_leaves_the_rest_running() {
+        let (_d, db) = db();
+        let guard = DiskGuard::new(10_240);
+        let s = guarded(&db, &guard);
+        let rows = seed(&s).await;
+        guard.observe(MIB);
+        assert!(guard.is_low());
+
+        let claimed = claim_all(&s).await;
+        for (label, id) in &rows {
+            let (st, attempts, ..) = state(&db, id).await;
+            if PAUSED.contains(&label.as_str()) {
+                assert!(!claimed.contains(id), "{label} must wait");
+                assert_eq!((st.as_str(), attempts), ("pending", 0), "{label}");
+            } else {
+                assert!(claimed.contains(id), "{label} must keep running");
+            }
+        }
+        // Every kind is in the table: running or paused, none forgotten.
+        for kind in kinds::ALL {
+            assert!(rows.iter().any(|(l, _)| l == kind), "{kind} not seeded");
+        }
+        assert_eq!(claimed.len() + PAUSED.len(), rows.len());
+
+        // The paused rows are claimed once the guard clears.
+        guard.observe(10 * 1024 * MIB + RESUME_MARGIN + 1);
+        assert!(!guard.is_low());
+        assert_eq!(claim_all(&s).await.len(), PAUSED.len());
+    }
+
+    #[tokio::test]
+    async fn the_band_between_the_threshold_and_the_margin_changes_nothing() {
+        let (_d, db) = db();
+        let guard = DiskGuard::new(10_240);
+        let s = guarded(&db, &guard);
+        let rows = seed(&s).await;
+        guard.observe(MIB);
+        let threshold = 10_240 * MIB;
+        // Inside the band it stays low and the bulk rows stay unclaimed.
+        guard.observe(threshold + RESUME_MARGIN / 2);
+        assert!(guard.is_low());
+        assert_eq!(claim_all(&s).await.len(), rows.len() - PAUSED.len());
+        guard.observe(threshold + RESUME_MARGIN);
+        assert!(guard.is_low());
+        assert!(claim_all(&s).await.is_empty());
+        // Above it, bulk resumes.
+        guard.observe(threshold + RESUME_MARGIN + 1);
+        assert_eq!(claim_all(&s).await.len(), PAUSED.len());
+    }
+
+    #[tokio::test]
+    async fn a_promoted_archive_row_is_claimed_while_low() {
+        let (_d, db) = db();
+        let guard = DiskGuard::new(10_240);
+        let s = guarded(&db, &guard);
+        let bulk =
+            || NewJob::new(kinds::ARCHIVE_MATCH, order::MATCH, json!({"matchId": "NA1_9"})).dedupe("NA1_9");
+        let id = s.enqueue(bulk()).await.unwrap().id;
+        guard.observe(MIB);
+        assert!(s.claim(i64::MAX).await.unwrap().is_none());
+
+        let mut asked = bulk();
+        asked.priority = priority::INTERACTIVE;
+        let promoted = s.queue().enqueue_or_promote(asked).await.unwrap();
+        assert_eq!(promoted.id, id);
+        assert_eq!(s.claim(i64::MAX).await.unwrap().unwrap().id, id);
+    }
+
+    #[tokio::test]
+    async fn an_off_guard_never_pauses() {
+        let (_d, db) = db();
+        let guard = DiskGuard::new(0);
+        let s = guarded(&db, &guard);
+        let rows = seed(&s).await;
+        guard.observe(0);
+        assert!(!guard.is_low());
+        assert_eq!(claim_all(&s).await.len(), rows.len());
+    }
+
+    #[tokio::test]
+    async fn a_low_disk_caps_the_idle_sleep_at_the_poll_interval() {
+        let (_d, db) = db();
+        let guard = DiskGuard::new(10_240);
+        let s = guarded(&db, &guard);
+        let mut later = NewJob::new(kinds::MAINTENANCE, priority::MAINTENANCE, json!({}));
+        later.run_after = Some(Clock::now().unix_ms + 3_600_000);
+        s.enqueue(later).await.unwrap();
+        assert!(
+            s.idle_for().await > IDLE_POLL,
+            "not low: sleeps until the row is due"
+        );
+        guard.observe(MIB);
+        assert!(s.idle_for().await <= IDLE_POLL);
+    }
+}

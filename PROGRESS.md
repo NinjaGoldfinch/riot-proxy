@@ -327,6 +327,7 @@ The VPS (38 GB) hit 97 %: `riot-proxy.db` 20.26 GB (timelines 12.7 GiB, matches 
 - [x] DSK-04 `match_facts.tier` replaces `match_tiers` (V0019); `facts:reextract` leaves the tier alone (#166, ADR-138)
 - [x] DSK-05 rune pages stored as a positional array, `FACTS_VERSION` 4; the boot catch-up rewrites old rows (#169, ADR-139)
 - [x] DSK-06 `WITHOUT ROWID` for `match_builds`, `match_bans` and every analytics table (V0020; after DSK-04) (#167, ADR-140)
+- [ ] DSK-10 `DISK_MIN_FREE_MB` (default 10240, 0 = off): the scheduler's claim skips bulk work (crawl collection, crawl/catch-up `archive:match`, `ladder:archive`, `ranks:lookup`, `timelines:backfill`) while free space is low, until threshold + 2 GiB; `diskLow` on `/v1/admin/stats`; `DataDirFreeLow` and `WalLarge` alerts (ADR-226; PR number to fill in)
 - [x] DSK-07 `match_facts` `WITHOUT ROWID` without `facts_champ` (V0021); after DSK-06, deployed once DSK-05's rewrite has finished (#170, ADR-141)
 - Deferred: puuid → integer player id (the next lever, every table and query); timeline sampling and the zstd dictionary belong to the raw-data work (THR-06b/d).
 

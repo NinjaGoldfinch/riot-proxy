@@ -22,6 +22,10 @@ pub static SIGNALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn config(extra: &[(&str, &str)]) -> Config {
     let mut env = vec![("RIOT_API_KEY".to_string(), TEST_KEY.to_string())];
     env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    // Tests never read the real free space (DSK-10): the guard is off unless asked for.
+    if !extra.iter().any(|(k, _)| *k == "DISK_MIN_FREE_MB") {
+        env.push(("DISK_MIN_FREE_MB".to_string(), "0".to_string()));
+    }
     Config::from_sources(Sources {
         env,
         ..Sources::default()
@@ -71,6 +75,7 @@ pub fn app_with_wait(
     let auth = std::sync::Arc::new(riot_proxy::http::auth::Auth::new(&config, db.clone()));
     let hub = riot_proxy::ws::Hub::new();
     let mirror = std::sync::Arc::new(riot_proxy::r#static::Mirror::new(dir.path().join("ddragon"), cdn));
+    let disk_guard = riot_proxy::db::disk::DiskGuard::new(config.disk_min_free_mb);
     let config = std::sync::Arc::new(config);
     let quotas = std::sync::Arc::new(riot_proxy::http::quota::Quotas::new());
     let stats = std::sync::Arc::new(riot_proxy::stats::Stats {
@@ -87,6 +92,7 @@ pub fn app_with_wait(
         fetcher: fetcher.clone(),
         quotas: std::sync::Arc::clone(&quotas),
         config: std::sync::Arc::clone(&config),
+        disk_guard,
     });
     let maintenance = std::sync::Arc::new(riot_proxy::jobs::maintenance::Maintenance::new(
         db.clone(),

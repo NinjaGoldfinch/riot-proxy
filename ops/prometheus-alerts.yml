@@ -56,3 +56,26 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: 'riot-proxy is not being scraped'
+
+      - alert: DataDirFreeLow
+        # DISK_MIN_FREE_MB (10 GiB) pauses bulk archiving and it resumes at
+        # 12 GiB; 15 GiB (16106127360 bytes) warns with headroom before that,
+        # so there is time to act. On 2026-12-16 production sat at 12.5 GB free.
+        expr: data_dir_free_bytes < 16106127360
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: 'Less than 15 GiB free on the data directory'
+          description: 'Bulk archiving pauses under DISK_MIN_FREE_MB (default 10 GiB). Free space or lower it.'
+          runbook: 'docs/operations/runbook.md §11 (Disk full on the shared volume)'
+
+      - alert: WalLarge
+        # The WAL grew by 15 GB in hours on 2026-12-08; a healthy one is
+        # checkpointed back to a few hundred MB. 2 GiB = 2147483648 bytes.
+        expr: sqlite_wal_bytes > 2147483648
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: 'The SQLite write-ahead log is over 2 GiB'
+          description: 'A long reader or a stalled checkpoint keeps the WAL growing; it takes disk until truncated.'
+          runbook: 'docs/operations/runbook.md §11 (Disk full on the shared volume)'

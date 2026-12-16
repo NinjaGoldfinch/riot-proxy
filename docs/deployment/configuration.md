@@ -43,6 +43,7 @@ Notation: `int(min..=max)` means a whole number in that range, `bool` accepts `t
 | `BULK_USAGE_CEILING` | float(0..=1) | `0.8` | no | share of a rate bucket bulk work may use while someone is active | `0.80` | `src/config.rs:927` |
 | `BULK_IDLE_CEILING` | float(0..=1), `< 1`, ≥ `BULK_USAGE_CEILING` | `0.95`, raised to `BULK_USAGE_CEILING` if that is higher and this is unset | no | bulk share once a scope has been idle `BULK_IDLE_AFTER_S` | `0.95` | `src/config.rs:120,928,995-1008` |
 | `BULK_IDLE_AFTER_S` | int(0..=86400) | `30` | no | idle threshold for the idle ceiling | `30` | `src/config.rs:929` |
+| `DISK_MIN_FREE_MB` | int(0..=1048576) | `10240` | no | bulk archiving pauses under this much free space on the data directory and resumes above it plus 2 GiB; `0` = off (DSK-10, ADR-226) | `10240` | `src/config.rs` |
 | `STALE_WHILE_REVALIDATE` | bool | `true` | no | serve stale entries while refreshing | `true` | `src/config.rs:930` |
 | `METRICS_INTERVAL_S` | int(1..=300) | `5` | no | tick of the `metrics` WebSocket topic | `5` | `src/config.rs:931` |
 | `METRICS_HISTORY_INTERVAL_S` | int(10..=3600) | `60` | no | cadence of the recorded metrics history | `60` | `src/config.rs:932` |

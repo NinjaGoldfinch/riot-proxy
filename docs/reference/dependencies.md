@@ -47,6 +47,7 @@ The third-party crates riot-proxy builds on, what each is for, and why some are 
 | `tempfile` | 3.27.0 | Per-test SQLite files and data directories |
 | `insta` | 1.48.0 | Snapshots (`tests/snapshots/`): OpenAPI document, error bodies, WS frames |
 | `proptest` | 1.11.0 | Property tests for the limiter (`proptest-regressions/`) |
+| `yaml_serde` | 0.10.7 | Parses `ops/prometheus-alerts.yml` in a unit test (DSK-10); already in the lock through utoipa's `yaml` feature |
 | `tokio-test`, `tokio-tungstenite` | 0.4.5, 0.29.0 | Async test helpers; WebSocket client for `/v1/ws` tests |
 | `async-trait` | 0.1.92 | Test wrappers around an `object_store` back end |
 

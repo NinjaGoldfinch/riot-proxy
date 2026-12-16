@@ -5836,7 +5836,7 @@
           "admin"
         ],
         "summary": "Archive and tracking counts, and what the database takes on disk",
-        "description": "`archivedMatches` counts the whole archive, which is not key-scoped: match ids are not encrypted, so it survives a key rotation. `trackedPlayers` is scoped to the current key and reads zero right after one. The `db*`, `wal*` and `disk*` fields are the SQLite file, its write-ahead log and free list, and the data directory's file system (DSK-01). The match and player counts are read with the request; the disk readings are sampled in the background with each history point (`METRICS_HISTORY_INTERVAL_S`, a minute by default), and `archivedTimelines`, the archive's bytes, `archiveBodies` and `archivePack*` every `ARCHIVE_STATS_INTERVAL_S` (an hour by default), a pass over every stored body; `sampledAt.slow` is the older of the two readings. `archiveBodies` and `archivePack*` say how much of the archive is in object storage (design/12): `archiveStoredBytes` counts only bodies still in SQLite.",
+        "description": "`archivedMatches` counts the whole archive, which is not key-scoped: match ids are not encrypted, so it survives a key rotation. `trackedPlayers` is scoped to the current key and reads zero right after one. The `db*`, `wal*` and `disk*` fields are the SQLite file, its write-ahead log and free list, and the data directory's file system (DSK-01). `diskLow` is true while free space is under `DISK_MIN_FREE_MB` and bulk archiving is paused (DSK-10). The match and player counts are read with the request; the disk readings are sampled in the background with each history point (`METRICS_HISTORY_INTERVAL_S`, a minute by default), and `archivedTimelines`, the archive's bytes, `archiveBodies` and `archivePack*` every `ARCHIVE_STATS_INTERVAL_S` (an hour by default), a pass over every stored body; `sampledAt.slow` is the older of the two readings. `archiveBodies` and `archivePack*` say how much of the archive is in object storage (design/12): `archiveStoredBytes` counts only bodies still in SQLite.",
         "operationId": "stats",
         "responses": {
           "200": {
@@ -6634,7 +6634,7 @@
         ],
         "summary": "Champion pick, ban and win rates",
         "description": "Aggregated from every archived match on the platform. Each participant is placed at the tier the ladder crawl or the latest league lookup of that player found them at, whichever is newer, and under `UNKNOWN` when neither has. Without `tier`, one row per champion summed over every tier (`tier: null`): pick and ban rates over every match in the slice (platform, queue, patch), each match counted once however many tiers its players were in, and averages over all the champion's games. With `tier`, a row per champion at that tier, its rates over the matches that had a player at the tier. `minGames` and `limit` apply to the rows returned: `totalGames` sums their games, while `totalMatches` is the rates' denominator, each match once, whatever `limit` and `minGames`. Recomputed per (platform, queue) when a crawl completes. Sends an `ETag`; a matching `If-None-Match` gets 304. Kept in memory until the next recompute: `X-Cache: HIT` from memory, `MISS` read from the tables. Games Riot flagged as remakes are left out unless `remakes=include`.",
-        "operationId": "champions",
+        "operationId": "player_champions",
         "parameters": [
           {
             "name": "platform",
@@ -13311,6 +13311,7 @@
           "dbFreelistPages",
           "diskFreeBytes",
           "diskTotalBytes",
+          "diskLow",
           "sampledAt"
         ],
         "properties": {
@@ -13401,6 +13402,10 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "diskLow": {
+            "type": "boolean",
+            "description": "True while free space on the data directory is under `DISK_MIN_FREE_MB`\nand bulk archiving is paused (DSK-10); clears above the threshold + 2 GiB."
           },
           "sampledAt": {
             "$ref": "#/components/schemas/SampledAt",
