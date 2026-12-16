@@ -98,7 +98,8 @@ Failures an operator or integrator meets with riot-proxy, each as symptom, likel
 
 - **Cause:** `wal_autocheckpoint=1000` (`src/db/mod.rs:68`) cannot complete while readers hold old snapshots; with readers always active the WAL never checkpointed on the 2-vCPU host (`docs/design/07-deployment.md:175`). The daily `maintenance` runs `PRAGMA wal_checkpoint(TRUNCATE)` and logs `checkpoint_busy`, `wal_frames`, `checkpointed` (`src/jobs/maintenance.rs:269-283`).
 - **Diagnose:** `/metrics` `sqlite_wal_bytes`; `ls -la /var/lib/riot-proxy/data/riot-proxy.db-wal`; the last `maintenance done` line.
-- **Fix:** `POST /v1/admin/maintenance/run` in a quiet moment; lower `JOB_CONCURRENCY` so fewer readers overlap. Never delete the `-wal` file (`deploy/README.md:258-265`).
+- **Since DSK-08 (ADR-225):** `WAL_SIZE_LIMIT_MB` (default 256) cuts the `-wal` file back after each reset, so a burst no longer leaves it at its peak. A reader that pins the WAL (the nightly `VACUUM INTO`) still lets it grow until the reader ends. The maintenance TRUNCATE retries 3 times 10 s apart and `lastRun.walTruncated` in `GET /v1/admin/backups` says whether it ran to the end.
+- **Fix:** `POST /v1/admin/maintenance/run` in a quiet moment; lower `JOB_CONCURRENCY` so fewer readers overlap; a restart folds the WAL into the database and removes it. Never delete the `-wal` file (`deploy/README.md:258-265`).
 
 ## Jobs
 

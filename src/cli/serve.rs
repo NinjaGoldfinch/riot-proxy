@@ -116,7 +116,11 @@ pub async fn serve_with(config: Config, options: ServeOptions) -> anyhow::Result
     )
     .await
     .with_context(|| format!("opening {}", path.display()))?;
-    tracing::info!(path = %path.display(), wal_size_limit = ?config.wal_size_limit_bytes(), "database ready");
+    tracing::info!(path = %path.display(), wal_size_limit = %match config.wal_size_limit_mb {
+            0 => "none".to_string(),
+            mb => format!("{mb} MiB"),
+        },
+        "database ready");
 
     let import = config
         .bootstrap_admin_key

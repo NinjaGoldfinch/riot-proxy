@@ -234,3 +234,165 @@ async fn stats_count_matches_timelines_and_bytes() {
     assert_eq!((s.matches, s.timelines, s.raw_bytes), (1, 1, MATCH.len() as i64));
     assert!(s.stored_bytes > 0 && s.stored_bytes < s.raw_bytes);
 }
+
+/// `n` matches with rowids 1..=n whose bodies are `body_len`-byte blobs: one
+/// in four packed, one in four offloaded (body X''), the rest local.
+fn seed_matches(n: i64, body_len: i64) -> String {
+    format!(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n})
+         INSERT INTO matches (match_id, region, patch, queue_id, game_end_ms, body_zstd, body_size, archived_at, packed_at, offloaded_at)
+         SELECT 'M' || i, 'asia', '16.19', 420, i, CASE WHEN i % 4 = 2 THEN x'' ELSE zeroblob({body_len} + i % 50) END,
+                {body_len} * 4 + i, i,
+                CASE WHEN i % 4 IN (1, 2) THEN 1 END, CASE WHEN i % 4 = 2 THEN 1 END
+         FROM s;"
+    )
+}
+
+/// What `stats` summed before DSK-08: the three statements on one connection.
+async fn single_statement_sums(db: &Db) -> (i64, i64, i64) {
+    db.read(|c| {
+        Ok::<_, ArchiveError>(c.query_row(
+            "SELECT count(*), coalesce(sum(length(body_zstd)), 0), coalesce(sum(body_size), 0) FROM matches",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_chunked_stats_equal_the_single_statements() {
+    // Fewer rows than a chunk, an exact multiple, none, and gaps in the rowids.
+    for (n, gaps) in [
+        (0, false),
+        (7, false),
+        (20, false),
+        (40, false),
+        (37, true),
+        (60, true),
+    ] {
+        let (_dir, db) = db();
+        db.write(move |c| {
+            c.execute_batch(&seed_matches(n, 100))?;
+            if gaps {
+                c.execute_batch("DELETE FROM matches WHERE rowid % 7 = 0 OR rowid IN (1, 2)")?;
+            }
+            c.execute_batch(
+                "INSERT INTO timelines (match_id, body_zstd, packed_at)
+                   SELECT match_id, x'28b52ffd', CASE WHEN rowid % 2 = 0 THEN 1 END FROM matches WHERE rowid % 3 = 0;
+                 INSERT INTO body_packs (pack_id, kind, bytes, bodies, live_bytes, sha256, created_at)
+                   VALUES ('p1', 'match', 500, 3, 400, x'00', 1), ('p2', 'match', 70, 1, 0, x'00', 2);",
+            )?;
+            Ok::<_, DbError>(())
+        })
+        .await
+        .unwrap();
+
+        let (rows, stored, raw) = single_statement_sums(&db).await;
+        let whole = stats(&db).await.unwrap();
+        for chunk in [1, 3, 10, 20] {
+            let s = stats_chunked(&db, chunk).await.unwrap();
+            assert_eq!(s, whole, "n={n} gaps={gaps} chunk={chunk}");
+            assert_eq!(
+                (s.matches, s.stored_bytes, s.raw_bytes),
+                (rows, stored, raw),
+                "n={n} chunk={chunk}"
+            );
+        }
+        assert_eq!(
+            (whole.packs, whole.pack_bytes, whole.pack_live_bytes),
+            (2, 570, 400)
+        );
+        let timelines: i64 = db
+            .read(|c| Ok::<_, DbError>(c.query_row("SELECT count(*) FROM timelines", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(whole.timelines, timelines);
+        let b = whole.match_bodies;
+        assert_eq!(b.local + b.packed + b.offloaded, rows, "n={n}");
+        if n >= 20 && !gaps {
+            assert!(b.local > 0 && b.packed > 0 && b.offloaded > 0, "{b:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_stats_reads_use_the_indexes_that_keep_them_short() {
+    let (_dir, db) = db();
+    let plan = |sql: &'static str, binds: usize| {
+        let db = db.clone();
+        async move {
+            db.read(move |c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter([0, 10].into_iter().take(binds)), |r| {
+                        r.get::<_, String>(3)
+                    })?;
+                Ok::<_, DbError>(rows.collect::<Result<Vec<_>, _>>()?.join(" | "))
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // The timeline count stays on the primary-key index and never opens the table.
+    let timelines = plan(TIMELINE_COUNT_SQL, 0).await;
+    assert!(timelines.contains("COVERING INDEX"), "{timelines}");
+    // A chunk seeks by rowid; it never scans the table from the start.
+    let chunk = plan(MATCH_SUMS_SQL, 2).await;
+    assert!(
+        chunk.contains("SEARCH matches USING INTEGER PRIMARY KEY"),
+        "{chunk}"
+    );
+}
+
+/// DSK-08 timing: the longest single `Db::read` of the byte-sum pass, as one
+/// statement and in chunks. `cargo test --lib archive::matches::tests::stats_read_timing -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "timing, seeds ~200 MB"]
+async fn stats_read_timing() {
+    const ROWS: i64 = 100_000;
+    let (dir, db) = db();
+    db.write(|c| Ok::<_, DbError>(c.execute_batch(&seed_matches(ROWS, 2_000))?))
+        .await
+        .unwrap();
+    db.write(|c| Ok::<_, DbError>(c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?))
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let single = single_statement_sums(&db).await;
+    let before = started.elapsed();
+
+    let (mut after, mut reads, mut last, mut sums) = (std::time::Duration::ZERO, 0, 0i64, (0, 0, 0));
+    loop {
+        let started = std::time::Instant::now();
+        let (n, s, r, max) = db
+            .read(move |c| {
+                Ok::<_, DbError>(
+                    c.query_row(MATCH_SUMS_SQL, rusqlite::params![last, STATS_CHUNK], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        after = after.max(started.elapsed());
+        reads += 1;
+        sums = (sums.0 + n, sums.1 + s, sums.2 + r);
+        match max {
+            Some(m) if n >= STATS_CHUNK => last = m,
+            _ => break,
+        }
+    }
+    assert_eq!(sums, single);
+    println!(
+        "DSK-08 stats timing, {ROWS} matches, db {} MB: longest single read before {before:?}, after {after:?} ({reads} reads of {STATS_CHUNK} rows)",
+        std::fs::metadata(dir.path().join("riot-proxy.db")).unwrap().len() / 1_000_000
+    );
+}

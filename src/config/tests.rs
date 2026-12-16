@@ -679,6 +679,26 @@ fn backup_keep_is_zero_to_a_year() {
     );
 }
 
+/// DSK-08: `WAL_SIZE_LIMIT_MB` is 256 by default, 0 (no limit) to 65536.
+#[test]
+fn wal_size_limit_defaults_to_256_mib_and_zero_is_no_limit() {
+    let c = load(env(&[]));
+    assert_eq!(c.wal_size_limit_mb, 256);
+    assert_eq!(c.wal_size_limit_bytes(), Some(268_435_456));
+    let c = load(env(&[("WAL_SIZE_LIMIT_MB", "0")]));
+    assert_eq!(c.wal_size_limit_bytes(), None);
+    let c = load(env(&[("WAL_SIZE_LIMIT_MB", "65536")]));
+    assert_eq!(c.wal_size_limit_bytes(), Some(65_536 * 1_048_576));
+    assert_eq!(
+        errors(env(&[("WAL_SIZE_LIMIT_MB", "65537")])),
+        ["WAL_SIZE_LIMIT_MB: '65537' is outside 0..=65536"]
+    );
+    assert_eq!(
+        errors(env(&[("WAL_SIZE_LIMIT_MB", "big")])),
+        ["WAL_SIZE_LIMIT_MB: 'big' is not a whole number"]
+    );
+}
+
 /// ADM-03: `GET /v1/admin/info` shows every variable but the Riot key, secrets masked.
 #[test]
 fn redacted_lists_every_variable_but_the_riot_key_and_masks_secrets() {
