@@ -1416,6 +1416,9 @@ mod disk_guard {
                 kinds::RANKS_LOOKUP => (order::RANKS, p.clone()),
                 kinds::NAMES_BACKFILL => (priority::BACKFILL, json!({})),
                 kinds::TIMELINES_BACKFILL => (priority::TIMELINE_BACKFILL, json!({"region": "americas"})),
+                // Lane-less kinds: they run only because they have no lane, so the
+                // cut-off cannot reach them. If a kind gains a lane, give it a laned
+                // payload here and classify it in the expected sets below.
                 _ => (priority::MAINTENANCE, json!({})),
             };
             rows.push((kind.to_string(), NewJob::new(kind, priority, payload)));

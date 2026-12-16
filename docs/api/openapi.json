@@ -6634,7 +6634,7 @@
         ],
         "summary": "Champion pick, ban and win rates",
         "description": "Aggregated from every archived match on the platform. Each participant is placed at the tier the ladder crawl or the latest league lookup of that player found them at, whichever is newer, and under `UNKNOWN` when neither has. Without `tier`, one row per champion summed over every tier (`tier: null`): pick and ban rates over every match in the slice (platform, queue, patch), each match counted once however many tiers its players were in, and averages over all the champion's games. With `tier`, a row per champion at that tier, its rates over the matches that had a player at the tier. `minGames` and `limit` apply to the rows returned: `totalGames` sums their games, while `totalMatches` is the rates' denominator, each match once, whatever `limit` and `minGames`. Recomputed per (platform, queue) when a crawl completes. Sends an `ETag`; a matching `If-None-Match` gets 304. Kept in memory until the next recompute: `X-Cache: HIT` from memory, `MISS` read from the tables. Games Riot flagged as remakes are left out unless `remakes=include`.",
-        "operationId": "player_champions",
+        "operationId": "champions",
         "parameters": [
           {
             "name": "platform",
