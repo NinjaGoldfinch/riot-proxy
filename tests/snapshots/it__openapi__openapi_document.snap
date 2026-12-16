@@ -4935,13 +4935,18 @@ expression: doc
           "jobsDeleted": {
             "minimum": 0,
             "type": "integer"
+          },
+          "walTruncated": {
+            "description": "The step-5 `wal_checkpoint(TRUNCATE)` ran to the end (busy 0), so the\n`-wal` file is empty. False when a reader still pinned the WAL after\nevery try (DSK-08).",
+            "type": "boolean"
           }
         },
         "required": [
           "backupsDeleted",
           "jobsDeleted",
           "historyDeleted",
-          "cacheSwept"
+          "cacheSwept",
+          "walTruncated"
         ],
         "type": "object"
       },
