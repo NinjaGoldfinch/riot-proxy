@@ -16,6 +16,8 @@ fn cmd(data_dir: &Path) -> Command {
         .env("RIOT_API_KEY", KEY)
         .env("DATA_DIR", data_dir)
         .env("LOG_FORMAT", "json")
+        // Never read the machine's real free space (DSK-10).
+        .env("DISK_MIN_FREE_MB", "0")
         .current_dir(data_dir.parent().unwrap());
     c
 }

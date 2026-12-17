@@ -44,6 +44,12 @@ pub struct ClaimFilter {
     pub lanes: String,
     pub methods: String,
     pub kinds: String,
+    /// Laned rows at this priority or later are not claimed (DSK-10);
+    /// `i64::MAX` when nothing is paused.
+    pub pause_from: i64,
+    /// JSON array of kinds not claimed from the lane-less head; `"[]"` when
+    /// nothing is paused.
+    pub paused_kinds: String,
 }
 
 impl ClaimFilter {
@@ -59,6 +65,22 @@ impl ClaimFilter {
         self
     }
 
+    /// Pause bulk work while the disk is low (DSK-10, ADR-226): laned rows from
+    /// [`scheduler::BULK_PAUSE_FROM`] on, and the lane-less kinds in
+    /// [`scheduler::BULK_PAUSED_UNLANED`]. Paused rows stay pending.
+    #[must_use]
+    pub fn with_bulk_paused(mut self, paused: bool) -> Self {
+        if paused {
+            self.pause_from = scheduler::BULK_PAUSE_FROM;
+            self.paused_kinds =
+                serde_json::to_string(scheduler::BULK_PAUSED_UNLANED).unwrap_or_else(|_| "[]".into());
+        } else {
+            self.pause_from = i64::MAX;
+            self.paused_kinds = "[]".into();
+        }
+        self
+    }
+
     pub fn new<'a, 'b>(
         lanes: impl IntoIterator<Item = &'a str>,
         methods: impl IntoIterator<Item = (&'b str, &'b str)>,
@@ -69,13 +91,16 @@ impl ClaimFilter {
             lanes: serde_json::to_string(&lanes).unwrap_or_else(|_| "[]".into()),
             methods: serde_json::to_string(&methods).unwrap_or_else(|_| "[]".into()),
             kinds: "{}".into(),
+            pause_from: i64::MAX,
+            paused_kinds: "[]".into(),
         }
     }
 }
 
 /// The job claim (design/06 §Claiming, SCH-01). `$1` is now, `$2` the open
-/// lanes, `$3` the blocked `"lane method"` pairs and `$4` the kind limits
-/// (see [`ClaimFilter`]); each binds the same value at every use on both
+/// lanes, `$3` the blocked `"lane method"` pairs, `$4` the kind limits, `$5`
+/// the priority from which laned rows are paused and `$6` the lane-less kinds
+/// paused while the disk is low (see [`ClaimFilter`]); each binds the same value at every use on both
 /// engines.
 ///
 /// `heads` is the best ready row of each open lane (in `CLAIM_ORDER`,
@@ -112,12 +137,14 @@ pub fn claim_sql(engine: Engine) -> String {
                        WHERE h.state = 'pending' AND h.lane = lanes.value AND +h.run_after <= $1
                          AND (h.method IS NULL OR h.lane || ' ' || h.method NOT IN (SELECT value FROM json_each($3)))
                          AND h.kind NOT IN (SELECT kind FROM capped)
+                         AND h.priority < $5
                        ORDER BY {order} LIMIT 1)
                 FROM json_each($2) AS lanes
               UNION ALL
               SELECT (SELECT h.id FROM jobs h
                        WHERE h.state = 'pending' AND h.lane IS NULL AND +h.run_after <= $1
                          AND h.kind NOT IN (SELECT kind FROM capped)
+                         AND h.kind NOT IN (SELECT value FROM json_each($6))
                        ORDER BY {order} LIMIT 1)
             )
             SELECT j.id FROM heads JOIN jobs j ON j.id = heads.id
@@ -166,6 +193,7 @@ impl Store for SqliteStore {
                     &claim_sql(Engine::Sqlite),
                     rusqlite::named_params! {
                         "$1": now_ms, "$2": filter.lanes, "$3": filter.methods, "$4": filter.kinds,
+                        "$5": filter.pause_from, "$6": filter.paused_kinds,
                     },
                     scheduler::row,
                 )
@@ -293,35 +321,42 @@ mod tests {
     /// a partial index of the running rows (at most one per worker).
     #[tokio::test]
     async fn the_claim_keeps_its_indexes_with_kind_limits() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_async(dir.path().join("t.db"), 1).await.unwrap();
-        let filter =
-            ClaimFilter::open().with_kind_limits(&BTreeMap::from([("aggregate:analytics".into(), 1)]));
-        let plan: Vec<String> = db
-            .write(move |c| {
-                let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {}", claim_sql(Engine::Sqlite)))?;
-                let rows = s.query_map(
-                    rusqlite::named_params! {
-                        "$1": 0, "$2": filter.lanes, "$3": filter.methods, "$4": filter.kinds,
-                    },
-                    |r| r.get::<_, String>(3),
-                )?;
-                rows.collect::<Result<_, _>>().map_err(DbError::from)
-            })
-            .await
-            .unwrap();
-        let text = plan.join("\n");
-        assert!(
-            !plan.iter().any(|l| l == "SCAN h" || l.starts_with("SCAN h ")),
-            "{text}"
-        );
-        assert!(
-            plan.iter()
-                .filter(|l| l.starts_with("SCAN r"))
-                .all(|l| l.contains("jobs_lane_running")),
-            "{text}"
-        );
-        assert!(text.contains("SEARCH h USING INDEX jobs_lane_claim"), "{text}");
+        for paused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open_async(dir.path().join("t.db"), 1).await.unwrap();
+            let filter = ClaimFilter::open()
+                .with_kind_limits(&BTreeMap::from([("aggregate:analytics".into(), 1)]))
+                .with_bulk_paused(paused);
+            let plan: Vec<String> = db
+                .write(move |c| {
+                    let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {}", claim_sql(Engine::Sqlite)))?;
+                    let rows = s.query_map(
+                        rusqlite::named_params! {
+                            "$1": 0, "$2": filter.lanes, "$3": filter.methods, "$4": filter.kinds,
+                            "$5": filter.pause_from, "$6": filter.paused_kinds,
+                        },
+                        |r| r.get::<_, String>(3),
+                    )?;
+                    rows.collect::<Result<_, _>>().map_err(DbError::from)
+                })
+                .await
+                .unwrap();
+            let text = plan.join("\n");
+            assert!(
+                !plan.iter().any(|l| l == "SCAN h" || l.starts_with("SCAN h ")),
+                "paused={paused}: {text}"
+            );
+            assert!(
+                plan.iter()
+                    .filter(|l| l.starts_with("SCAN r"))
+                    .all(|l| l.contains("jobs_lane_running")),
+                "paused={paused}: {text}"
+            );
+            assert!(
+                text.contains("SEARCH h USING INDEX jobs_lane_claim"),
+                "paused={paused}: {text}"
+            );
+        }
     }
 
     #[cfg(feature = "postgres")]

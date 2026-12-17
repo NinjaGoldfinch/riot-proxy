@@ -104,6 +104,7 @@ Values come from CLI flags, then the environment, then `.env`, then the built-in
 | `CACHE_L1_MAX_MB` | `128` | In-memory cache budget |
 | `BULK_USAGE_CEILING` | `0.80` | Share of each rate-limit bucket that background work may use while someone is using the app |
 | `BULK_IDLE_CEILING` / `BULK_IDLE_AFTER_S` | `0.95` / `30` | Background work's share once a region has had no interactive request for that many seconds |
+| `DISK_MIN_FREE_MB` | `10240` | Bulk archiving (crawl match collection, crawl `archive:match`, timeline backfill) pauses while the data directory has less free than this, and resumes above it plus 2 GiB; `0` never pauses |
 | `ARCHIVE_TIMELINES` | `true` | Archive jobs (ladder crawls, polls, backfills) also fetch match timelines: one more request per match, and large. `false` turns that off. Timelines fetched through the API are archived either way |
 | `LADDER_CRAWL_S` / `LADDER_TIER_FLOOR` | `0` / `MASTER` | Scheduled ladder crawls (0 = on demand) and their depth |
 | `ADMIN_IP_ALLOWLIST` | — | IPs and CIDRs allowed to reach `/v1/admin/*` |

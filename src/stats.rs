@@ -28,7 +28,7 @@ use utoipa::ToSchema;
 use crate::archive::matches::{self, ArchiveError};
 use crate::clock::Clock;
 use crate::config::Config;
-use crate::db::disk::{self, Usage};
+use crate::db::disk::{self, DiskGuard, Usage};
 use crate::db::{Db, DbError};
 use crate::fetcher::Fetcher;
 use crate::http::quota::{QuotaUse, Quotas};
@@ -81,6 +81,9 @@ pub struct Stats {
     pub quotas: Arc<Quotas>,
     /// The bulk gate's settings (ADM-04).
     pub config: Arc<Config>,
+    /// Pauses bulk archiving while the disk is low; fed by [`Stats::sample_slow`]
+    /// (DSK-10, ADR-226).
+    pub disk_guard: DiskGuard,
 }
 
 /// The fast set: what the dashboard wants to see move (ADM-02).
@@ -884,11 +887,16 @@ impl Stats {
     /// Read the slow set and keep it; the disk gauges (DSK-01) move with it.
     pub async fn sample_slow(&self) -> Result<Arc<Slow>, SampleError> {
         let at = Clock::now().unix_ms;
-        let (disk, l2_rows) = tokio::try_join!(
+        let (disk, l2_rows) = tokio::join!(
             async { disk::usage(&self.db).await.map_err(SampleError::from) },
             async { self.l2_rows().await.map_err(SampleError::from) },
-        )?;
+        );
+        // The guard sees the reading even when `l2_rows` failed; with no
+        // reading it keeps its last state.
+        let disk = disk?;
+        self.disk_guard.observe(disk.disk_free_bytes);
         disk::record(&disk);
+        let l2_rows = l2_rows?;
         let slow = Arc::new(Slow { at, disk, l2_rows });
         self.samples.set_slow(Arc::clone(&slow));
         Ok(slow)

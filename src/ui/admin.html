@@ -1990,7 +1990,8 @@ function renderArchive() {
     tile('Object storage', fmtBytes(st?.archivePackBytes), b ? `${fmt(st.archivePacks)} packs · ${compact(off)} offloaded · ${compact(b.matches.packed + b.timelines.packed)} packed` : '&nbsp;'),
     tile('Players', compact(st?.knownPlayers ?? s?.totals?.knownPlayers), `${fmt(st?.trackedPlayers ?? s?.totals?.trackedPlayers)} tracked`),
     tile('Database', fmtBytes(disk?.dbBytes), `${fmtBytes(disk?.freelistBytes)} free pages · WAL ${fmtBytes(disk?.walBytes)}`),
-    tile('Disk free', fmtBytes(disk?.freeBytes), dl.used == null ? '—' : `${pct(dl.used, 0)} used of ${fmtBytes(disk.totalBytes)}`, dl.level === 'good' ? null : dl.level),
+    // DSK-10: while the guard has bulk archiving paused, say so; a worse level already shown stays.
+    tile('Disk free', fmtBytes(disk?.freeBytes), `${st?.diskLow ? 'bulk paused · ' : ''}${dl.used == null ? '—' : `${pct(dl.used, 0)} used of ${fmtBytes(disk.totalBytes)}`}`, st?.diskLow ? (dl.level === 'critical' ? 'critical' : 'warning') : (dl.level === 'good' ? null : dl.level)),
   ].join('');
   if (disk?.totalBytes) {
     const parts = storageParts({ dbBytes: disk.dbBytes, freelistBytes: disk.freelistBytes, walBytes: disk.walBytes, totalBytes: disk.totalBytes, freeBytes: disk.freeBytes });

@@ -118,6 +118,12 @@ Reads of offloaded bodies log one `warn` ending in `reading from Riot` and fall 
 
 Signals: `data_dir_free_bytes` on `/metrics` (`src/db/disk.rs:73`), `diskFreeBytes` in `/v1/admin/stats`, `warn` `backup skipped: not enough disk` when free space is under 1.2 × (db + wal) (`src/jobs/maintenance.rs:36`, `:313-325`), ninja-monitor's `disk filling`. The database, its WAL, `backups/`, `ddragon/`, the site checkout and journald share the volume.
 
+**The automatic pause (DSK-10, ADR-226).** Under `DISK_MIN_FREE_MB` free (default 10 240 MiB; 0 turns it off) the scheduler stops claiming bulk work; above that plus 2 GiB it resumes. It logs one `warn` `disk low: bulk archiving paused` on entering and one `info` `disk free again: bulk archiving resumed` on leaving, each with `free_bytes` and `threshold_bytes`, and `GET /v1/admin/stats` shows `diskLow` (the Archive tab's Disk free tile says `bulk paused`). It is fed at boot and by the sample taken with each metrics-history point (a minute by default), so it can take up to a minute to notice; when no reading is available it keeps its last state.
+- **Paused:** `ladder:collect`, `archive:match` queued by a crawl or the boot catch-up, `ranks:lookup`, `timelines:backfill`, `ladder:archive`. **Still running:** interactive and depth-ranked `archive:match` (a match a client asked for still archives), polls, `ladder:crawl`/`apex`/`walk`, a looked-up player's history walk (`backfill:player` and its depth-ranked `archive:match`; `LOOKUP_BACKFILL_LIMIT` defaults to no limit), `names:backfill`, analytics, `maintenance`, `archive:offload` and any prune job. So Riot calls fall; they do not stop.
+- Paused rows stay `pending`, are not purged, and `GET /v1/admin/jobs/queue` still lists them as ready. A job running when the guard trips finishes, and a `ladder:collect` in flight can still queue more `archive:match` rows, which wait.
+- The state is in memory and re-read at boot. `archive:offload` frees pages inside the database file, not disk space (step 4): if the database file itself took the space, the pause lasts until you free space (steps 1–5) or lower `DISK_MIN_FREE_MB` and restart.
+- To test it, set `DISK_MIN_FREE_MB` above the current free space and restart: the warn line appears once and the bulk rows wait; setting it back and restarting resumes. Alerts: `DataDirFreeLow` (under 15 GiB for 10 m) and `WalLarge` (WAL over 2 GiB for 30 m), §18.
+
 After space is freed, the backup the guard skipped is taken by the next restart or by §16's route; until one is written, every restart runs maintenance (AVL-13, ADR-214).
 
 1. `df -h /var/lib/riot-proxy`; `sudo du -sh /var/lib/riot-proxy/data/backups /var/lib/riot-proxy/data/ddragon /opt/ninjagoldfinch-lol`; `sudo journalctl --disk-usage`.
@@ -143,6 +149,8 @@ Levers, in order of effect: `ARCHIVE_TIMELINES=false` (a timeline averaged 62.3 
 | One rebuild at a time (default) | `JOB_KIND_LIMITS=aggregate:analytics=1,archive:offload=1` | `src/config.rs:130`, `:910` |
 | No timelines | `ARCHIVE_TIMELINES=false` | `src/config.rs:941` |
 | No incremental analytics; crawls and rank lookups queue full rebuilds as before THR-03 | `AGGREGATE_DELTA_S=0` | `src/config.rs:973`; `src/jobs/analytics.rs:106-115` |
+
+Automatically: below `DISK_MIN_FREE_MB` free the scheduler skips bulk kinds on its own (§11, DSK-10); no restart and no purge. `GET /v1/admin/jobs/queue` still lists those paused rows as ready.
 
 Without a restart: `DELETE /v1/admin/jobs?kind=archive:match&state=pending&dryRun=true` counts, then without `dryRun` deletes pending rows of one kind in 5 000-row chunks (`src/routes/admin.rs:1506-1538`; `src/jobs/scheduler.rs:830-869`); running rows are untouched. Resume by reverting the env and restarting; crawls re-enqueue the missing work on their next tick.
 
@@ -190,6 +198,8 @@ Nothing scrapes `/metrics` today (Prometheus on `ngf-mon-syd1` is planned, `docs
 | `CacheHitRatioLow` (warning) | hit+neg+stale over all reads < 70 % for 15 m (`:26-41`) | check `CACHE_TTL_OVERRIDES` and `CACHE_L1_MAX_MB`; `troubleshooting.md` §12 |
 | `UpstreamErrorRateHigh` (warning) | > 10 % of Riot calls 5xx/network for 10 m (`:43-50`) | §8 step 3 |
 | `ProxyDown` (critical) | `up{job="riot-proxy"} == 0` for 2 m (`:52-57`) | §1 |
+| `DataDirFreeLow` (warning) | `data_dir_free_bytes` under 15 GiB for 10 m | §11; bulk archiving pauses at `DISK_MIN_FREE_MB` |
+| `WalLarge` (warning) | `sqlite_wal_bytes` over 2 GiB for 30 m | §11 step 1; a long reader or stalled checkpoint keeps the WAL growing |
 
 ## 19. Analytics: deltas, rebuilds and Recompute now
 
@@ -233,4 +243,4 @@ What runs (SITE-13, SITE-17, design/14 §Status poller): an in-process task, not
 
 ---
 **Sources:** `deploy/README.md:6-16,24-25,51-62,82,87-105,121-125,140-142,202,222-270`, `docs/design/07-deployment.md:74-97,177,191,208,212-216,233`, `docs/design/04-data-and-cache.md:427-437`, `docs/design/12-object-storage-and-hosting.md:459-460,819-830,832-838,846-848`, `docs/DECISIONS.md:1268,1783-1800`, `ops/prometheus-alerts.yml:6-58`, `PROGRESS.md:325,342`, `src/app.rs:35,308`, `src/cli/serve.rs:96,115-126,143-153,165-169,208-219,535-605,617,617-617,619`, `src/archive/tiers.rs:129-294`, `scripts/restart-bench.sh`, `docs/workflows/release-process.md:54,85`, `src/cli/mod.rs:83-89`, `src/cli/key.rs:46-57`, `src/cli/packs.rs:55-65`, `src/config.rs:130,134-135,970,798-802,845-852,882-885,919-953,960,995-1008,1010-1014,1206-1209`, `src/consumers.rs:12,95-107`, `src/cache/keys.rs:31-37,81-99,118-181`, `src/cache/l2.rs:398-416`, `src/http/auth.rs:30,296-313`, `src/http/request_id.rs:64`, `src/riot/client.rs:184-189,529,544,572`, `src/riot/limiter/mod.rs:315-320,409-440`, `src/riot/limiter/headers.rs:31-42`, `src/fetcher.rs:53-54,929-949`, `src/archive/matches.rs:295,306,317`, `src/archive/mod.rs:216-235`, `src/archive/offload.rs:89-118`, `src/archive/objects.rs:142`, `src/jobs/offload.rs:147,204-207`, `src/jobs/scheduler.rs:40-42,160-171,750-822,830-869,1010,1125,1371-1377`, `src/jobs/maintenance.rs:36,38,220-227,231-287,310-325`, `src/jobs/ddragon.rs:212-229,241,258,287-291`, `src/jobs/ticks.rs:225-403`, `src/jobs/analytics.rs:106-115,799-884,1124-1310`, `src/archive/analytics/delta.rs:158-231`, `src/stats.rs:276-290`, `src/cli/serve.rs:370-383`, `docs/thr/THR-03-plan.md`, `src/jobs/activity.rs:40-42`, `src/routes/health.rs:21,59-145`, `src/routes/admin.rs:180-219,264-266,386-389,832-882,890-924,1012-1029,1311-1395,1506-1538,1636-1654,1864,1886-1910,1924-1941,2413-2415,2454-2493,2599-2622,2678-2686`, `src/ws/socket.rs:40`, `src/telemetry.rs:41-42,53-66`, `src/db/disk.rs:73`, `src/db/migrations/V0001__init.sql:5-13`, `ninja-monitor:deploy/config.example.toml:64-99`
-**Last verified:** 2026-11-21 against commit `592dc88`
+**Last verified:** 2026-12-17 against commit `fdbb53d`

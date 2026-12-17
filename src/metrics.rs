@@ -534,4 +534,40 @@ mod tests {
             assert!(doc.contains(&row), "metrics.md is missing the row:\n{row}");
         }
     }
+
+    /// DSK-10: the alert file parses, every rule has what Prometheus needs,
+    /// and the disk rules read gauges the catalogue has.
+    #[test]
+    fn the_alert_rules_parse_and_include_the_disk_rules() {
+        let doc: yaml_serde::Value =
+            yaml_serde::from_str(include_str!("../ops/prometheus-alerts.yml")).expect("valid YAML");
+        let mut found = Vec::new();
+        for group in doc["groups"].as_sequence().expect("groups") {
+            for rule in group["rules"].as_sequence().expect("rules") {
+                let name = rule["alert"].as_str().expect("alert name");
+                assert!(
+                    rule["expr"].as_str().is_some_and(|e| !e.is_empty()),
+                    "{name}: expr"
+                );
+                assert!(rule["for"].as_str().is_some(), "{name}: for");
+                assert!(rule["labels"]["severity"].as_str().is_some(), "{name}: severity");
+                found.push((name.to_string(), rule.clone()));
+            }
+        }
+        for (name, gauge, hold) in [
+            ("DataDirFreeLow", DATA_DIR_FREE_BYTES, "10m"),
+            ("WalLarge", SQLITE_WAL_BYTES, "30m"),
+        ] {
+            let (_, rule) = found
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("{name}"));
+            assert!(rule["expr"].as_str().unwrap().contains(gauge), "{name}");
+            assert!(CATALOGUE.iter().any(|m| m.name == gauge), "{gauge}");
+            assert_eq!(rule["for"].as_str(), Some(hold), "{name}");
+            assert_eq!(rule["labels"]["severity"].as_str(), Some("warning"), "{name}");
+            let runbook = rule["annotations"]["runbook"].as_str().expect("runbook");
+            assert!(runbook.contains("runbook.md"), "{name}: {runbook}");
+        }
+    }
 }

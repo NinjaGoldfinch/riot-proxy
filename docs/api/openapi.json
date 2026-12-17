@@ -5836,7 +5836,7 @@
           "admin"
         ],
         "summary": "Archive and tracking counts, and what the database takes on disk",
-        "description": "`archivedMatches` counts the whole archive, which is not key-scoped: match ids are not encrypted, so it survives a key rotation. `trackedPlayers` is scoped to the current key and reads zero right after one. The `db*`, `wal*` and `disk*` fields are the SQLite file, its write-ahead log and free list, and the data directory's file system (DSK-01). The match and player counts are read with the request; the disk readings are sampled in the background with each history point (`METRICS_HISTORY_INTERVAL_S`, a minute by default), and `archivedTimelines`, the archive's bytes, `archiveBodies` and `archivePack*` every `ARCHIVE_STATS_INTERVAL_S` (an hour by default), a pass over every stored body; `sampledAt.slow` is the older of the two readings. `archiveBodies` and `archivePack*` say how much of the archive is in object storage (design/12): `archiveStoredBytes` counts only bodies still in SQLite.",
+        "description": "`archivedMatches` counts the whole archive, which is not key-scoped: match ids are not encrypted, so it survives a key rotation. `trackedPlayers` is scoped to the current key and reads zero right after one. The `db*`, `wal*` and `disk*` fields are the SQLite file, its write-ahead log and free list, and the data directory's file system (DSK-01). `diskLow` is true while free space is under `DISK_MIN_FREE_MB` and bulk archiving is paused (DSK-10). The match and player counts are read with the request; the disk readings are sampled in the background with each history point (`METRICS_HISTORY_INTERVAL_S`, a minute by default), and `archivedTimelines`, the archive's bytes, `archiveBodies` and `archivePack*` every `ARCHIVE_STATS_INTERVAL_S` (an hour by default), a pass over every stored body; `sampledAt.slow` is the older of the two readings. `archiveBodies` and `archivePack*` say how much of the archive is in object storage (design/12): `archiveStoredBytes` counts only bodies still in SQLite.",
         "operationId": "stats",
         "responses": {
           "200": {
@@ -13311,6 +13311,7 @@
           "dbFreelistPages",
           "diskFreeBytes",
           "diskTotalBytes",
+          "diskLow",
           "sampledAt"
         ],
         "properties": {
@@ -13401,6 +13402,10 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "diskLow": {
+            "type": "boolean",
+            "description": "True while free space on the data directory is under `DISK_MIN_FREE_MB`\nand bulk archiving is paused (DSK-10); clears above the threshold + 2 GiB."
           },
           "sampledAt": {
             "$ref": "#/components/schemas/SampledAt",
