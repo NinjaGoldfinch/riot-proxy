@@ -760,3 +760,91 @@ async fn a_boots_sweeps_keep_only_a_players_expired_cache_rows() {
         "the boot's sweep and maintenance's both left the player's row and no other"
     );
 }
+
+/// DSK-08: a reader that pins the WAL blocks the step-5 TRUNCATE. The run
+/// retries, logs each busy try, and still succeeds with `walTruncated: false`;
+/// once the reader is gone the next run reports true.
+#[tokio::test]
+async fn a_truncate_blocked_by_a_reader_is_retried_logged_and_reported() {
+    use std::time::Duration;
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seed(&db).await;
+    // A reader holds a snapshot from before the run's own writes.
+    let reader = rusqlite::Connection::open_with_flags(
+        dir.path().join("riot-proxy.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let before: i64 = reader
+        .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before, 4);
+    db.write(|c| {
+        Ok::<_, DbError>(c.execute_batch("INSERT INTO metrics_history (at, point) VALUES (1, '{}')")?)
+    })
+    .await
+    .unwrap();
+
+    // No backup (keep 0): the run is the trims, the sweep and the checkpoint.
+    let m = Maintenance::new(db.clone(), dir.path().join("backups"), 0, Kept::none())
+        .with_checkpoint_wait(Duration::from_millis(50), Duration::from_millis(50));
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+    );
+    let report = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        m.run_once(NOW).await.unwrap()
+    };
+    assert!(!report.wal_truncated);
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        log.matches("WAL truncate blocked by a reader; retrying").count(),
+        3,
+        "{log}"
+    );
+    assert!(log.contains("attempt=3"), "{log}");
+    // The last report is the one the admin endpoint serialises.
+    let json = serde_json::to_value(m.last().unwrap().report.as_ref().unwrap()).unwrap();
+    assert_eq!(json["walTruncated"], false);
+    // The blocked tries left the writer free: it still takes writes, and its
+    // lock wait is back to the usual 5 s.
+    let wait: i64 = db
+        .write(|c| Ok::<_, DbError>(c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(wait, 5000);
+
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+    let report = m.run_once(NOW + 1).await.unwrap();
+    assert!(report.wal_truncated);
+    let json = serde_json::to_value(m.last().unwrap().report.as_ref().unwrap()).unwrap();
+    assert_eq!(json["walTruncated"], true);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("riot-proxy.db-wal"))
+            .unwrap()
+            .len(),
+        0
+    );
+}

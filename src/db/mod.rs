@@ -55,6 +55,12 @@ mod embedded {
 
 /// Pragmas every connection gets (design 04). `journal_mode` and
 /// `wal_autocheckpoint` are database-wide and set by the writer only.
+/// `journal_size_limit` (DSK-08) is a per-connection pager setting, not a
+/// database-wide one, and only the writer sets it: it is the connection that
+/// commits frames and resets the WAL, and the one every checkpoint, the
+/// maintenance TRUNCATE included, runs on. The readers and the `VACUUM INTO`
+/// connection are read-only, so they never commit or reset and their value
+/// would never be consulted.
 const CONNECTION_PRAGMAS: &[(&str, &str)] = &[
     ("busy_timeout", "5000"),
     ("foreign_keys", "ON"),
@@ -67,6 +73,27 @@ const WRITER_PRAGMAS: &[(&str, &str)] = &[
     ("synchronous", "NORMAL"),
     ("wal_autocheckpoint", "1000"),
 ];
+
+/// The default `WAL_SIZE_LIMIT_MB` (256) in bytes.
+pub const DEFAULT_WAL_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// The writer's `busy_timeout` (design 04), also what it is restored to.
+pub const WRITER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How [`Db::open_with`] sets the database up.
+#[derive(Debug, Clone, Copy)]
+pub struct DbOptions {
+    /// `PRAGMA journal_size_limit` on the writer, in bytes; `None` is no limit.
+    pub wal_size_limit: Option<u64>,
+}
+
+impl Default for DbOptions {
+    fn default() -> Self {
+        Self {
+            wal_size_limit: Some(DEFAULT_WAL_SIZE_LIMIT),
+        }
+    }
+}
 
 /// Queued writes before `write()` callers start waiting for the writer.
 const WRITE_QUEUE: usize = 1024;
@@ -217,6 +244,11 @@ impl Db {
     /// connections. Blocking — call from `spawn_blocking` or before the runtime starts,
     /// or use [`Db::open_async`].
     pub fn open(path: &Path, readers: usize) -> Result<Self, DbError> {
+        Self::open_with(path, readers, DbOptions::default())
+    }
+
+    /// [`Db::open`] with `options`.
+    pub fn open_with(path: &Path, readers: usize, options: DbOptions) -> Result<Self, DbError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|source| DbError::CreateDir {
                 path: parent.to_path_buf(),
@@ -227,6 +259,7 @@ impl Db {
         let mut writer = Connection::open(path)?;
         apply_pragmas(&writer, WRITER_PRAGMAS)?;
         apply_pragmas(&writer, CONNECTION_PRAGMAS)?;
+        set_journal_size_limit(&writer, options.wal_size_limit)?;
         migrate(&mut writer)?;
         optimize(&writer)?;
         let stamps = Arc::new(Stamps::new());
@@ -273,6 +306,11 @@ impl Db {
     /// [`Db::open`] on the blocking pool.
     pub async fn open_async(path: PathBuf, readers: usize) -> Result<Self, DbError> {
         tokio::task::spawn_blocking(move || Self::open(&path, readers)).await?
+    }
+
+    /// [`Db::open_with`] on the blocking pool.
+    pub async fn open_async_with(path: PathBuf, readers: usize, options: DbOptions) -> Result<Self, DbError> {
+        tokio::task::spawn_blocking(move || Self::open_with(&path, readers, options)).await?
     }
 
     /// Give this database the bucket its offloaded bodies live in (design/12).
@@ -563,6 +601,24 @@ impl Db {
 /// statistics on their next read.
 pub fn optimize(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch("PRAGMA optimize = 0x10002")?;
+    Ok(())
+}
+
+/// Set the writer's `journal_size_limit` and check it reads back. `None` is
+/// -1: SQLite's 0 means "cut the WAL to nothing after each reset", never
+/// "no limit".
+fn set_journal_size_limit(conn: &Connection, limit: Option<u64>) -> Result<(), DbError> {
+    let want = match limit {
+        Some(bytes) => i64::try_from(bytes).unwrap_or(i64::MAX),
+        None => -1,
+    };
+    let got: i64 = conn.pragma_update_and_check(None, "journal_size_limit", want, |r| r.get(0))?;
+    if got != want {
+        return Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+            Some(format!("journal_size_limit is {got}, not the {want} set")),
+        )));
+    }
     Ok(())
 }
 

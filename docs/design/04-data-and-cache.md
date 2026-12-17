@@ -46,7 +46,10 @@ PRAGMA cache_size = -65536;        -- 64 MB page cache
 PRAGMA mmap_size = 268435456;      -- 256 MB, read path
 PRAGMA temp_store = MEMORY;
 PRAGMA wal_autocheckpoint = 1000;
+PRAGMA journal_size_limit = 268435456;  -- writer only (DSK-08): WAL_SIZE_LIMIT_MB, -1 when 0
 ```
+
+`journal_size_limit` is a per-connection pager setting, so only the writer sets it: it is the connection that commits frames, resets the WAL and runs every checkpoint. SQLite cuts the `-wal` file back to the limit on the first commit after each reset. It never refuses or delays a write, and it cannot shrink a WAL a reader still pins; the file shrinks after the reader ends (ADR-225). `WAL_SIZE_LIMIT_MB=0` is `-1` (no limit), never SQLite's `0`, which cuts the file to nothing after each reset.
 
 Connection policy:
 

@@ -23,7 +23,7 @@ use crate::cache::l1::L1;
 use crate::cache::l2::{self, L2Writer};
 use crate::config::Config;
 use crate::consumers;
-use crate::db::Db;
+use crate::db::{Db, DbOptions};
 use crate::fetcher::{Fetcher, FetcherParts};
 use crate::http::auth::Auth;
 use crate::http::quota::Quotas;
@@ -107,10 +107,20 @@ pub async fn serve_with(config: Config, options: ServeOptions) -> anyhow::Result
     telemetry::spawn_upkeep(metrics.clone());
 
     let path = super::sqlite_path(&config)?.to_path_buf();
-    let db = Db::open_async(path.clone(), Db::default_readers())
-        .await
-        .with_context(|| format!("opening {}", path.display()))?;
-    tracing::info!(path = %path.display(), "database ready");
+    let db = Db::open_async_with(
+        path.clone(),
+        Db::default_readers(),
+        DbOptions {
+            wal_size_limit: config.wal_size_limit_bytes(),
+        },
+    )
+    .await
+    .with_context(|| format!("opening {}", path.display()))?;
+    tracing::info!(path = %path.display(), wal_size_limit = %match config.wal_size_limit_mb {
+            0 => "none".to_string(),
+            mb => format!("{mb} MiB"),
+        },
+        "database ready");
 
     let import = config
         .bootstrap_admin_key

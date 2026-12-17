@@ -520,33 +520,88 @@ fn body_states(c: &rusqlite::Connection, kind: Kind, total: i64) -> Result<BodyS
     })
 }
 
-pub async fn stats(db: &Db) -> Result<Stats, ArchiveError> {
-    db.read(|c| {
-        let (matches, stored_bytes, raw_bytes) = c.query_row(
-            "SELECT count(*), coalesce(sum(length(body_zstd)), 0), coalesce(sum(body_size), 0) FROM matches",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let timelines = c.query_row("SELECT count(*) FROM timelines", [], |r| r.get(0))?;
-        let (packs, pack_bytes, pack_live_bytes) = c.query_row(
-            "SELECT count(*), coalesce(sum(bytes), 0), coalesce(sum(live_bytes), 0) FROM body_packs",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        Ok::<_, ArchiveError>(Stats {
-            matches,
-            timelines,
-            stored_bytes,
-            raw_bytes,
-            match_bodies: body_states(c, Kind::Match, matches)?,
-            timeline_bodies: body_states(c, Kind::Timeline, timelines)?,
-            packs,
-            pack_bytes,
-            pack_live_bytes,
-        })
-    })
-    .await
+/// Rows of `matches` summed per read in [`stats`] (DSK-08): each range is its
+/// own `Db::read`, so no read transaction, and no WAL snapshot, lasts longer
+/// than one range.
+pub const STATS_CHUNK: i64 = 20_000;
+
+/// One range of the byte-sum pass: the `matches` rows with a rowid above
+/// `?1`, at most `?2` of them. `length(body_zstd)` is taken inside the
+/// subquery: SQLite does not flatten an aggregate over a `LIMIT` subquery, so
+/// returning the blob itself would load every body whole.
+const MATCH_SUMS_SQL: &str = "SELECT count(*), coalesce(sum(stored), 0), coalesce(sum(body_size), 0), max(id) \
+     FROM (SELECT rowid AS id, length(body_zstd) AS stored, body_size FROM matches WHERE rowid > ?1 ORDER BY rowid LIMIT ?2)";
+
+/// (rows, zstd bytes, raw bytes) over all of `matches`, `chunk` rows per read.
+async fn match_sums(db: &Db, chunk: i64) -> Result<(i64, i64, i64), ArchiveError> {
+    let (mut rows, mut stored, mut raw) = (0i64, 0i64, 0i64);
+    let mut after = 0i64;
+    loop {
+        let (n, s, r, last) = db
+            .read(move |c| {
+                Ok::<_, ArchiveError>(c.query_row(MATCH_SUMS_SQL, rusqlite::params![after, chunk], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        // NULL when the range is empty: an empty table, or a
+                        // row count that is an exact multiple of the chunk.
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                })?)
+            })
+            .await?;
+        rows += n;
+        stored += s;
+        raw += r;
+        match last {
+            Some(last) if n >= chunk => after = last,
+            _ => return Ok((rows, stored, raw)),
+        }
+    }
 }
+
+pub async fn stats(db: &Db) -> Result<Stats, ArchiveError> {
+    stats_chunked(db, STATS_CHUNK).await
+}
+
+/// [`stats`] with `chunk` rows of `matches` per read. Every figure keeps its
+/// meaning; the reads are no longer one snapshot (they never were: the counts
+/// were separate autocommit statements).
+async fn stats_chunked(db: &Db, chunk: i64) -> Result<Stats, ArchiveError> {
+    let (matches, stored_bytes, raw_bytes) = match_sums(db, chunk).await?;
+    // count(*) runs on the covering primary-key index and never opens the
+    // table: one short read, where a rowid walk would read the bodies' pages.
+    let timelines: i64 = db
+        .read(|c| Ok::<_, ArchiveError>(c.query_row(TIMELINE_COUNT_SQL, [], |r| r.get(0))?))
+        .await?;
+    let (packs, pack_bytes, pack_live_bytes) = db
+        .read(|c| {
+            Ok::<_, ArchiveError>(c.query_row(
+                "SELECT count(*), coalesce(sum(bytes), 0), coalesce(sum(live_bytes), 0) FROM body_packs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .await?;
+    let match_bodies = db.read(move |c| body_states(c, Kind::Match, matches)).await?;
+    let timeline_bodies = db
+        .read(move |c| body_states(c, Kind::Timeline, timelines))
+        .await?;
+    Ok(Stats {
+        matches,
+        timelines,
+        stored_bytes,
+        raw_bytes,
+        match_bodies,
+        timeline_bodies,
+        packs,
+        pack_bytes,
+        pack_live_bytes,
+    })
+}
+
+const TIMELINE_COUNT_SQL: &str = "SELECT count(*) FROM timelines";
 
 /// The ids not yet archived, in their input order (duplicates kept). What the
 /// backfill and the ladder crawl use to skip matches they already have.

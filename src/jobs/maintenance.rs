@@ -16,7 +16,13 @@
 //! 3. **Sweep** expired L2 cache rows.
 //! 4. **Optimize:** `PRAGMA optimize` refreshes the planner's statistics
 //!    where they are missing or stale (ADR-102).
-//! 5. **Checkpoint** the WAL with `PRAGMA wal_checkpoint(TRUNCATE)`.
+//! 5. **Checkpoint** the WAL with `PRAGMA wal_checkpoint(TRUNCATE)`. A reader
+//!    that pins the WAL (busy = 1) is logged and waited out: up to
+//!    [`CHECKPOINT_TRIES`] tries, [`CHECKPOINT_WAIT`] apart, each its own
+//!    write with a short lock wait so the writer is never held for the pause.
+//!    Still busy after the last try is not an error: the run reports
+//!    `walTruncated: false` and `journal_size_limit` (DSK-08) cuts the file
+//!    back after the next reset.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -34,6 +40,14 @@ pub const KEEP_BACKUPS: usize = 14;
 /// on the backup directory's file system, else it is skipped. The copy is
 /// about the file's live size; the rest is room for the day's writes.
 pub const BACKUP_FREE_FACTOR: f64 = 1.2;
+/// Tries at the step-5 TRUNCATE checkpoint while a reader blocks it.
+pub const CHECKPOINT_TRIES: u32 = 3;
+/// The pause between those tries.
+pub const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long one TRUNCATE try waits for readers: the writer's `busy_timeout`
+/// is set to this for the statement, so queued writes and `/readyz` are not
+/// held for the usual 5 s.
+pub const CHECKPOINT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// `done` jobs kept this long (design/06).
 pub const JOB_RETENTION_MS: i64 = 7 * 24 * 3_600_000;
 /// `metrics_history` kept this long (design/04: 1440 rows at 60 s).
@@ -124,6 +138,10 @@ pub struct Report {
     pub jobs_deleted: usize,
     pub history_deleted: usize,
     pub cache_swept: usize,
+    /// The step-5 `wal_checkpoint(TRUNCATE)` ran to the end (busy 0), so the
+    /// `-wal` file is empty. False when a reader still pinned the WAL after
+    /// every try (DSK-08).
+    pub wal_truncated: bool,
 }
 
 /// The last run this process made (ADM-06, `GET /v1/admin/backups`).
@@ -151,6 +169,10 @@ pub struct Maintenance {
     /// `BACKUP_KEEP`: backups kept, newest first; 0 takes none.
     pub keep: usize,
     pub disk_free: DiskFree,
+    /// The pause between TRUNCATE tries ([`CHECKPOINT_WAIT`]).
+    checkpoint_wait: std::time::Duration,
+    /// One try's wait for readers ([`CHECKPOINT_LOCK_WAIT`]).
+    checkpoint_lock_wait: std::time::Duration,
     /// The L2 rows the sweep leaves past their hard TTL (AVL-08): `serve`
     /// passes [`Kept::for_scope`](crate::cache::l2::Kept::for_scope), so a
     /// player's expired copy outlives the daily sweep as it does boot's.
@@ -172,6 +194,8 @@ impl Maintenance {
             backup_dir,
             keep,
             disk_free: Arc::new(crate::db::disk::free_bytes),
+            checkpoint_wait: CHECKPOINT_WAIT,
+            checkpoint_lock_wait: CHECKPOINT_LOCK_WAIT,
             cache_kept,
             last: RwLock::new(None),
             bucket_jobs: None,
@@ -201,6 +225,19 @@ impl Maintenance {
     /// Replace how free disk space is read (tests).
     pub fn with_disk_free(mut self, f: DiskFree) -> Self {
         self.disk_free = f;
+        self
+    }
+
+    /// Replace the pause between TRUNCATE tries and one try's wait for
+    /// readers (tests).
+    #[must_use]
+    pub fn with_checkpoint_wait(
+        mut self,
+        pause: std::time::Duration,
+        lock_wait: std::time::Duration,
+    ) -> Self {
+        self.checkpoint_wait = pause;
+        self.checkpoint_lock_wait = lock_wait;
         self
     }
 
@@ -267,15 +304,8 @@ impl Maintenance {
             .map_err(|e| fail(&e))?;
         self.db.optimize().await.map_err(|e| fail(&e))?;
 
-        let (busy, log, moved): (i64, i64, i64) = self
-            .db
-            .write(|c| {
-                Ok::<_, DbError>(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?)
-            })
-            .await
-            .map_err(|e| fail(&e))?;
+        let (busy, log, moved) = self.checkpoint().await.map_err(|e| fail(&e))?;
+        report.wal_truncated = busy == 0;
         tracing::info!(
             ?report,
             checkpoint_busy = busy,
@@ -288,6 +318,46 @@ impl Maintenance {
 }
 
 impl Maintenance {
+    /// `wal_checkpoint(TRUNCATE)`, retried while a reader blocks it. Each try
+    /// is its own write; the pause between them is here, not in a closure, so
+    /// the writer is free meanwhile. Returns the last try's (busy, log frames,
+    /// checkpointed frames).
+    async fn checkpoint(&self) -> Result<(i64, i64, i64), DbError> {
+        let lock_wait = self.checkpoint_lock_wait;
+        let mut last = (1, 0, 0);
+        for attempt in 1..=CHECKPOINT_TRIES {
+            last = self
+                .db
+                .write(move |c| {
+                    c.busy_timeout(lock_wait)?;
+                    let result = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    });
+                    // Restored whatever the checkpoint did, as the readiness probe does.
+                    let restored = c.busy_timeout(crate::db::WRITER_BUSY_TIMEOUT);
+                    let got = result?;
+                    restored?;
+                    Ok::<_, DbError>(got)
+                })
+                .await?;
+            let (busy, log, moved) = last;
+            if busy == 0 {
+                break;
+            }
+            tracing::warn!(
+                attempt,
+                tries = CHECKPOINT_TRIES,
+                wal_frames = log,
+                checkpointed = moved,
+                "WAL truncate blocked by a reader; retrying"
+            );
+            if attempt < CHECKPOINT_TRIES {
+                tokio::time::sleep(self.checkpoint_wait).await;
+            }
+        }
+        Ok(last)
+    }
+
     /// Today's backup, unless one exists, the disk is short, or the copy
     /// fails: the last two are logged and reported, never returned, so the
     /// trims, the sweep and the checkpoint still run (ADR-136).

@@ -35,6 +35,7 @@ async fn writer_has_every_design_04_pragma() {
                 "mmap_size",
                 "temp_store",
                 "wal_autocheckpoint",
+                "journal_size_limit",
             ]
             .iter()
             .map(|p| Ok((p.to_string(), pragma(c, p)?)))
@@ -51,12 +52,92 @@ async fn writer_has_every_design_04_pragma() {
         ("mmap_size", "268435456"),
         ("temp_store", "2"), // MEMORY
         ("wal_autocheckpoint", "1000"),
+        ("journal_size_limit", "268435456"), // WAL_SIZE_LIMIT_MB's 256 (DSK-08)
     ];
     let expected: Vec<(String, String)> = expected
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     assert_eq!(got, expected);
+}
+
+fn open_limited(limit: Option<u64>) -> (tempfile::TempDir, Db) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open_with(
+        &dir.path().join("riot-proxy.db"),
+        1,
+        DbOptions {
+            wal_size_limit: limit,
+        },
+    )
+    .expect("open");
+    (dir, db)
+}
+
+/// DSK-08: the writer's `journal_size_limit` is the configured bytes, and no
+/// limit is -1: SQLite's 0 would cut the WAL to nothing after every reset.
+#[tokio::test]
+async fn the_writers_journal_size_limit_is_the_configured_bytes_and_none_is_minus_one() {
+    for (limit, want) in [
+        (Some(1_048_576), "1048576"),
+        (Some(65_536 * 1_048_576), "68719476736"),
+        (None, "-1"),
+    ] {
+        let (_dir, db) = open_limited(limit);
+        let got = db
+            .write(|c| Ok::<_, DbError>(pragma(c, "journal_size_limit")?))
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{limit:?}");
+    }
+}
+
+/// Write `mib` MiB of blobs in one transaction.
+fn burst(c: &Connection, mib: usize) -> Result<(), DbError> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS burst (b BLOB)")?;
+    let tx = c.unchecked_transaction()?;
+    for _ in 0..mib {
+        tx.execute("INSERT INTO burst VALUES (zeroblob(1048576))", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The size of the `-wal` file after a burst of 16 MiB, a RESTART checkpoint
+/// with no reader open, and one small commit (the commit after a reset is
+/// what applies the limit; TRUNCATE would zero the file whatever the limit).
+async fn wal_after_burst_and_restart(limit: Option<u64>) -> u64 {
+    let (dir, db) = open_limited(limit);
+    let path = dir.path().join("riot-proxy.db");
+    db.write(|c| {
+        // Only the explicit checkpoint folds the log, so the burst is whole.
+        c.pragma_update(None, "wal_autocheckpoint", 0)?;
+        burst(c, 16)?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    let big = std::fs::metadata(disk::wal_path(&path)).unwrap().len();
+    assert!(big > 16 * 1_048_576, "{big}");
+    db.write(|c| {
+        let busy: i64 = c.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| r.get(0))?;
+        assert_eq!(busy, 0, "no reader is open");
+        c.execute("INSERT INTO burst VALUES (x'00')", [])?;
+        Ok::<_, DbError>(())
+    })
+    .await
+    .unwrap();
+    std::fs::metadata(disk::wal_path(&path)).unwrap().len()
+}
+
+#[tokio::test]
+async fn a_burst_over_the_limit_is_cut_back_after_the_next_reset() {
+    const LIMIT: u64 = 1_048_576;
+    let capped = wal_after_burst_and_restart(Some(LIMIT)).await;
+    assert!(capped <= LIMIT, "-wal is {capped} bytes, over the {LIMIT} limit");
+    // The control: the same sequence with no limit leaves the file at its peak.
+    let free = wal_after_burst_and_restart(None).await;
+    assert!(free > 16 * 1_048_576, "-wal is {free} bytes");
 }
 
 #[tokio::test]
