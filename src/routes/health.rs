@@ -15,7 +15,7 @@ use utoipa_axum::routes;
 
 use crate::app::AppState;
 use crate::cache::keys::KeyScope;
-use crate::db::{Db, DbError, WriterStatus};
+use crate::db::{Db, DbError, WRITER_BUSY_TIMEOUT, WriterStatus};
 
 /// A readiness probe that cannot get a write slot this quickly counts as not ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,9 +25,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(2);
 /// occupying the writer, where a concurrent `/readyz` would take it for a busy
 /// write making progress, for the connection's 5 s `busy_timeout`.
 const PROBE_LOCK_WAIT: Duration = Duration::from_millis(1500);
-
-/// The writer connection's `busy_timeout` (design 04), restored after the probe.
-const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A busy writer that has made no progress for this long is stalled (WR-02,
 /// ADR-180). Tests shorten it with `Db::set_writer_stall`.

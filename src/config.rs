@@ -55,6 +55,7 @@ pub const VARS: &[&str] = &[
     "ARCHIVE_TIMELINES",
     "TIMELINE_BACKFILL_PATCHES",
     "BACKUP_KEEP",
+    "WAL_SIZE_LIMIT_MB",
     "ARCHIVE_OBJECT_URL",
     "ARCHIVE_OBJECT_ENDPOINT",
     "ARCHIVE_OBJECT_REGION",
@@ -413,6 +414,10 @@ pub struct Config {
     /// `BACKUP_KEEP` (DSK-02): daily `VACUUM INTO` backups kept in
     /// `$DATA_DIR/backups`; 0 takes none.
     pub backup_keep: u32,
+    /// `WAL_SIZE_LIMIT_MB` (DSK-08): `PRAGMA journal_size_limit` on the writer,
+    /// in MiB, so the `-wal` file is cut back to it after each WAL reset
+    /// instead of staying at its peak; 0 = no limit.
+    pub wal_size_limit_mb: u32,
     /// `ARCHIVE_OBJECT_URL`: unset keeps every body in SQLite and registers
     /// no offload (design/12).
     pub archive_object_url: Option<ObjectUrl>,
@@ -523,6 +528,11 @@ pub struct Config {
 pub const REDACTED: &str = "[REDACTED]";
 
 impl Config {
+    /// `WAL_SIZE_LIMIT_MB` in bytes; `None` for 0 (no limit).
+    pub fn wal_size_limit_bytes(&self) -> Option<u64> {
+        (self.wal_size_limit_mb > 0).then(|| u64::from(self.wal_size_limit_mb) * 1_048_576)
+    }
+
     /// Every variable in [`VARS`] but `RIOT_API_KEY`, with the value this
     /// process runs with, written as it would be in `.env` (ADM-03,
     /// `GET /v1/admin/info`). Secrets (`BOOTSTRAP_ADMIN_KEY`, a Postgres
@@ -581,6 +591,7 @@ impl Config {
             ("ARCHIVE_TIMELINES", s(self.archive_timelines)),
             ("TIMELINE_BACKFILL_PATCHES", s(self.timeline_backfill_patches)),
             ("BACKUP_KEEP", s(self.backup_keep)),
+            ("WAL_SIZE_LIMIT_MB", s(self.wal_size_limit_mb)),
             (
                 "ARCHIVE_OBJECT_URL",
                 self.archive_object_url.as_ref().map(ToString::to_string),
@@ -947,6 +958,7 @@ impl Config {
             archive_timelines: v.bool("ARCHIVE_TIMELINES", true),
             timeline_backfill_patches: v.int("TIMELINE_BACKFILL_PATCHES", 0, 0, 1000),
             backup_keep: v.int("BACKUP_KEEP", 14, 0, 365),
+            wal_size_limit_mb: v.int("WAL_SIZE_LIMIT_MB", 256, 0, 65_536),
             archive_object_url: objects.url,
             archive_object_endpoint: objects.endpoint,
             archive_object_region: v.string("ARCHIVE_OBJECT_REGION", "auto"),

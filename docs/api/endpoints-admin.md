@@ -134,7 +134,7 @@ A probe on a Riot key that is rejected answers `502 UPSTREAM_ERROR`, as any Riot
 | GET | `/v1/admin/metrics/history` | none | `{intervalS,maxPoints,points[]}`; `intervalS` is `METRICS_HISTORY_INTERVAL_S` (60) | `src/routes/admin.rs:L2440` |
 | GET | `/v1/admin/info` | none | `{version,gitSha,rustc,builtAt,startedAt,uptimeSeconds,env,role,keyScope,features{devUi,docsUi,dashboardUi,authDisabled,archiveTimelines,staleWhileRevalidate,trustProxy,postgres},workers,config{…}}`; `RIOT_API_KEY` is never listed and other secrets read `[REDACTED]` | `src/routes/admin.rs:L2502` |
 | GET | `/v1/admin/recent` | `?kind` in `requests` (default), `errors`; `?limit` 1 to 500 (default 100) | `{kind,capacity,requests?[{at,method,route,path,status,cache,latencyMs,consumer,requestId}],errors?[{at,code,status,message,requestId}]}`; rings of 500 requests and 200 errors, lost on restart | `src/routes/admin.rs:L2562` |
-| GET | `/v1/admin/backups` | none | `{dir,keep,files[{name,bytes,modifiedAt}],lastRun,diskFreeBytes}`, metadata only | `src/routes/admin.rs:L2632` |
+| GET | `/v1/admin/backups` | none | `{dir,keep,files[{name,bytes,modifiedAt}],lastRun,diskFreeBytes}`, metadata only; `lastRun.walTruncated` is false when the step-5 TRUNCATE checkpoint stayed blocked by a reader after its retries (DSK-08) | `src/routes/admin.rs:L2632` |
 
 Captured `/v1/admin/info`, shortened:
 

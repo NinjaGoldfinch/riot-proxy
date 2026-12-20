@@ -137,7 +137,7 @@ The defaults already schedule no crawl and no full analytics recompute (`LADDER_
 LADDER_CRAWL_S=0          # already the default; stated for clarity
 AGGREGATE_DELTA_S=0       # no aggregate:delta tick (src/config.rs:888)
 JOB_CONCURRENCY=1         # one worker (also --job-concurrency)
-BACKUP_KEEP=0             # no backup file in data/backups from the daily maintenance (src/config.rs:916)
+BACKUP_KEEP=0             # no backup file in data/backups from the daily maintenance (src/config.rs:954)
 LOG_LEVEL=riot_proxy=debug,tower_http=info   # a tracing filter (.env.example:21-22)
 ```
 

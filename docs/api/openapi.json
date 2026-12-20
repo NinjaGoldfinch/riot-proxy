@@ -18029,7 +18029,8 @@
           "backupsDeleted",
           "jobsDeleted",
           "historyDeleted",
-          "cacheSwept"
+          "cacheSwept",
+          "walTruncated"
         ],
         "properties": {
           "backup": {
@@ -18068,6 +18069,10 @@
           "cacheSwept": {
             "type": "integer",
             "minimum": 0
+          },
+          "walTruncated": {
+            "type": "boolean",
+            "description": "The step-5 `wal_checkpoint(TRUNCATE)` ran to the end (busy 0), so the\n`-wal` file is empty. False when a reader still pinned the WAL after\nevery try (DSK-08)."
           }
         }
       },
