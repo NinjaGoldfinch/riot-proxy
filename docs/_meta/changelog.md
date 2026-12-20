@@ -2,6 +2,10 @@
 
 Dated log of changes to this documentation set. One line per change; the newest first.
 
+## 2026-12-17
+
+- DSK-08 (ADR-225): `WAL_SIZE_LIMIT_MB` caps the SQLite WAL with `journal_size_limit` on the writer; maintenance retries the TRUNCATE checkpoint and reports `walTruncated`; the archive byte-sum pass reads in chunks. `operations/runbook.md` §11 and `operations/troubleshooting.md` describe the cap; `api/endpoints-admin.md` notes `lastRun.walTruncated`. Pages citing `src/config.rs`, `src/config/tests.rs`, `src/cli/*`, `src/db/mod.rs`, `src/db/tests.rs`, `src/jobs/maintenance.rs`, `src/archive/matches.rs`, `src/stats.rs`, `src/routes/health.rs`, `tests/maintenance.rs` or `.env.example` were re-verified against `fdbb53d` (footers refreshed; `development-setup.md` `BACKUP_KEEP` citation moved to `src/config.rs:954`).
+
 ## 2026-11-21
 
 - SITE-16 (ADR-222): the status and rotations passthrough 200s are typed (`PlatformDataDto`, `StatusDto`, `ContentDto`, `UpdateDto`, `ChampionInfo`). `api/openapi.json` regenerated; `api/endpoints-riot-lol.md` lists the ten typed passthrough bodies and what is required; `workflows/adding-an-endpoint.md` says how a passthrough 200 gets a schema; `workflows/testing.md` and `workflows/adding-a-riot-call.md` describe the body-only recordings; `_meta/doc-maintenance.md` names the recordings test. `src/routes/docs.rs` citations past `RIOT_BODIES` moved by two lines in `api/endpoints.md`, `workflows/development-setup.md` and `workflows/adding-an-endpoint.md` (whose `371-374` for `spec()` was stale and is now `396-400`); `architecture/components.md`, `deployment/security.md`, `integration/authentication.md` and `_meta/inventory.md` cite lines before it and were re-verified against `9d288ff` with no citation moved.
@@ -105,4 +109,4 @@ Dated log of changes to this documentation set. One line per change; the newest 
 
 ---
 **Sources:** this documentation set
-**Last verified:** 2026-11-21 against commit `65ccdc9`
+**Last verified:** 2026-12-17 against commit `fdbb53d`

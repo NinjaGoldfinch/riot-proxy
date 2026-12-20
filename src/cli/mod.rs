@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use crate::config::{Config, ConfigArgs, Database};
-use crate::db::Db;
+use crate::db::{Db, DbOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -153,7 +153,10 @@ pub(crate) fn sqlite_path(config: &Config) -> anyhow::Result<&std::path::Path> {
 pub(crate) async fn open_db(config: &Config) -> anyhow::Result<Db> {
     use anyhow::Context;
     let path = sqlite_path(config)?.to_path_buf();
-    Db::open_async(path.clone(), 1)
+    let options = DbOptions {
+        wal_size_limit: config.wal_size_limit_bytes(),
+    };
+    Db::open_async_with(path.clone(), 1, options)
         .await
         .with_context(|| format!("opening {}", path.display()))
 }

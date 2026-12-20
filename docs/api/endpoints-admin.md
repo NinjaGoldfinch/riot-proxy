@@ -134,7 +134,7 @@ A probe on a Riot key that is rejected answers `502 UPSTREAM_ERROR`, as any Riot
 | GET | `/v1/admin/metrics/history` | none | `{intervalS,maxPoints,points[]}`; `intervalS` is `METRICS_HISTORY_INTERVAL_S` (60) | `src/routes/admin.rs:L2440` |
 | GET | `/v1/admin/info` | none | `{version,gitSha,rustc,builtAt,startedAt,uptimeSeconds,env,role,keyScope,features{devUi,docsUi,dashboardUi,authDisabled,archiveTimelines,staleWhileRevalidate,trustProxy,postgres},workers,config{…}}`; `RIOT_API_KEY` is never listed and other secrets read `[REDACTED]` | `src/routes/admin.rs:L2502` |
 | GET | `/v1/admin/recent` | `?kind` in `requests` (default), `errors`; `?limit` 1 to 500 (default 100) | `{kind,capacity,requests?[{at,method,route,path,status,cache,latencyMs,consumer,requestId}],errors?[{at,code,status,message,requestId}]}`; rings of 500 requests and 200 errors, lost on restart | `src/routes/admin.rs:L2562` |
-| GET | `/v1/admin/backups` | none | `{dir,keep,files[{name,bytes,modifiedAt}],lastRun,diskFreeBytes}`, metadata only | `src/routes/admin.rs:L2632` |
+| GET | `/v1/admin/backups` | none | `{dir,keep,files[{name,bytes,modifiedAt}],lastRun,diskFreeBytes}`, metadata only; `lastRun.walTruncated` is false when the step-5 TRUNCATE checkpoint stayed blocked by a reader after its retries (DSK-08) | `src/routes/admin.rs:L2632` |
 
 Captured `/v1/admin/info`, shortened:
 
@@ -150,4 +150,4 @@ Captured `/v1/admin/info`, shortened:
 
 ---
 **Sources:** `src/stats.rs:L276-L290`, `src/routes/admin.rs:L44-L107,L114-L171,L180-L326,L336-L435,L454-L502,L524-L571,L580-L594,L630-L653,L664,L717-L780,L832-L882,L890-L924,L969,L1012-L1040,L1077-L1206,L1214-L1250,L1264-L1356,L1371-L1538,L1585-L1615,L1636-L1654,L1676-L1691,L1702-L1760,L1768-L1808,L1847-L1864,L1886-L1910,L1920-L1941,L1952-L2013,L2025-L2049,L2108-L2126,L2213-L2241,L2293-L2327,L2356-L2378,L2391-L2400,L2410-L2431,L2440,L2454-L2502,L2538-L2574,L2599-L2640,L2678-L2686`, `src/routes/admin/ladder_probe.rs:L40-L42,L119-L147,L349-L353,L385-L432,L456-L494`, `src/http/body.rs:L341-L391`, `src/http/validate.rs:L81-L88,L253-L259`, `src/http/auth.rs:L301-L313,L361-L378`, `src/http/recent.rs:L111-L124`, `docs/_meta/scratch/routes.md` §1.8, live capture against `target/debug/riot-proxy` 2.7.0
-**Last verified:** 2026-11-09 against commit `302025d`
+**Last verified:** 2026-12-17 against commit `fdbb53d`

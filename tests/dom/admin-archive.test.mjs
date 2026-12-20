@@ -66,7 +66,7 @@ test('backups: listed with sizes; one older than 36 h is flagged; the last run i
   scene.backups = {
     dir: '/data/backups', keep: 14, diskFreeBytes: 51 * 1024 ** 3,
     files: [{ name: 'riot-proxy-2026-10-11.db', bytes: 21 * 1024 ** 3, modifiedAt: Date.now() - 40 * H }],
-    lastRun: { at: Date.now() - 2 * H, ms: 1500, error: null, report: { backup: null, backupSkipped: '1 bytes free, the copy needs 9', backupFailed: null, backupsDeleted: 0, jobsDeleted: 12, historyDeleted: 3, cacheSwept: 4 } },
+    lastRun: { at: Date.now() - 2 * H, ms: 1500, error: null, report: { backup: null, backupSkipped: '1 bytes free, the copy needs 9', backupFailed: null, backupsDeleted: 0, jobsDeleted: 12, historyDeleted: 3, cacheSwept: 4, walTruncated: true } },
   };
   const p = await page({ key: KEY, hash: '#archive' });
   try {

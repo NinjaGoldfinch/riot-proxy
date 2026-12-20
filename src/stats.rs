@@ -106,7 +106,9 @@ pub struct Slow {
 
 /// The archive's counts and byte sums (`matches::stats`): a pass over every
 /// stored body, so sampled every `ARCHIVE_STATS_INTERVAL_S` (an hour by
-/// default) and reused in between (AVL-06, ADR-213).
+/// default) and reused in between (AVL-06, ADR-213). The pass is read in
+/// key-range chunks, each its own short read (DSK-08), so it never pins a WAL
+/// snapshot for the whole table.
 #[derive(Debug, Clone)]
 pub struct ArchiveSample {
     /// Unix ms the sample was read.
@@ -862,8 +864,10 @@ impl Stats {
     }
 
     /// Read the archive's counts and byte sums and keep them: a pass over
-    /// every stored body (`SCAN matches`), so the sampler does it every
-    /// `ARCHIVE_STATS_INTERVAL_S`, not with each history point.
+    /// every stored body, so the sampler does it every
+    /// `ARCHIVE_STATS_INTERVAL_S`, not with each history point. It reads
+    /// `matches` in key-range chunks of `STATS_CHUNK` rows, each its own
+    /// `Db::read` (DSK-08), so no read lasts the whole table.
     pub async fn sample_archive(&self) -> Result<Arc<ArchiveSample>, ArchiveError> {
         let at = Clock::now().unix_ms;
         let archive = Arc::new(ArchiveSample {
