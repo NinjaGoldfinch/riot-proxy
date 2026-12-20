@@ -93,6 +93,8 @@ export async function setup(): Promise<void> {
       LADDER_QUEUES: 'RANKED_SOLO_5x5',
       LADDER_TIER_FLOOR: 'MASTER',
       AGGREGATE_MIN_GAMES: '0',
+      // Never pause on the host's real free space (DSK-10).
+      DISK_MIN_FREE_MB: '0',
       TRACK_POLL_LIVE_S: '10',
       TRACK_POLL_RANK_S: '30',
       TRACK_POLL_MATCH_S: '30',

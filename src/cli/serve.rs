@@ -122,6 +122,19 @@ pub async fn serve_with(config: Config, options: ServeOptions) -> anyhow::Result
         },
         "database ready");
 
+    // The disk guard (DSK-10, ADR-226) is seeded before any worker starts, so
+    // a restart on a full disk does not begin with a crawl's worth of claims.
+    let disk_guard = crate::db::disk::DiskGuard::new(config.disk_min_free_mb);
+    match crate::db::disk::free_bytes(&crate::db::disk::dir_of(&path)) {
+        Ok(free) => {
+            disk_guard.observe(free);
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "could not read the data directory's free space; the disk guard starts not low"
+        ),
+    }
+
     let import = config
         .bootstrap_admin_key
         .as_ref()
@@ -373,7 +386,8 @@ pub async fn serve_with(config: Config, options: ServeOptions) -> anyhow::Result
     }
     let scheduler = crate::jobs::Scheduler::with_queue(queue.clone(), handlers)
         .with_limiter(Arc::clone(&limiter))
-        .with_activity(activity.clone());
+        .with_activity(activity.clone())
+        .with_disk_guard(disk_guard.clone());
     // The dashboard's documents: the `metrics` topic ticks only while someone
     // holds it; the sampler (started with the workers, below) reads the
     // table-scanning parts in the background and records the history
@@ -393,6 +407,7 @@ pub async fn serve_with(config: Config, options: ServeOptions) -> anyhow::Result
         fetcher: fetcher.clone(),
         quotas: Arc::clone(&quotas),
         config: Arc::clone(&config),
+        disk_guard: disk_guard.clone(),
     });
     let metrics_topic = crate::ws::metrics::spawn(
         Arc::clone(&stats),

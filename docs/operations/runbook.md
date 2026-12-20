@@ -118,6 +118,12 @@ Reads of offloaded bodies log one `warn` ending in `reading from Riot` and fall 
 
 Signals: `data_dir_free_bytes` on `/metrics` (`src/db/disk.rs:73`), `diskFreeBytes` in `/v1/admin/stats`, `warn` `backup skipped: not enough disk` when free space is under 1.2 × (db + wal) (`src/jobs/maintenance.rs:36`, `:313-325`), ninja-monitor's `disk filling`. The database, its WAL, `backups/`, `ddragon/`, the site checkout and journald share the volume.
 
+**The automatic pause (DSK-10, ADR-226).** Under `DISK_MIN_FREE_MB` free (default 10 240 MiB; 0 turns it off) the scheduler stops claiming bulk work; above that plus 2 GiB it resumes. It logs one `warn` `disk low: bulk archiving paused` on entering and one `info` `disk free again: bulk archiving resumed` on leaving, each with `free_bytes` and `threshold_bytes`, and `GET /v1/admin/stats` shows `diskLow` (the Archive tab's Disk free tile says `bulk paused`). It is fed at boot and by the sample taken with each metrics-history point (a minute by default), so it can take up to a minute to notice; when no reading is available it keeps its last state.
+- **Paused:** `ladder:collect`, `archive:match` queued by a crawl or the boot catch-up, `ranks:lookup`, `timelines:backfill`, `ladder:archive`. **Still running:** interactive and depth-ranked `archive:match` (a match a client asked for still archives), polls, `ladder:crawl`/`apex`/`walk`, a looked-up player's history walk (`backfill:player` and its depth-ranked `archive:match`; `LOOKUP_BACKFILL_LIMIT` defaults to no limit), `names:backfill`, analytics, `maintenance`, `archive:offload` and any prune job. So Riot calls fall; they do not stop.
+- Paused rows stay `pending`, are not purged, and `GET /v1/admin/jobs/queue` still lists them as ready. A job running when the guard trips finishes, and a `ladder:collect` in flight can still queue more `archive:match` rows, which wait.
+- The state is in memory and re-read at boot. `archive:offload` frees pages inside the database file, not disk space (step 4): if the database file itself took the space, the pause lasts until you free space (steps 1–5) or lower `DISK_MIN_FREE_MB` and restart.
+- To test it, set `DISK_MIN_FREE_MB` above the current free space and restart: the warn line appears once and the bulk rows wait; setting it back and restarting resumes. Alerts: `DataDirFreeLow` (under 15 GiB for 10 m) and `WalLarge` (WAL over 2 GiB for 30 m), §18.
+
 After space is freed, the backup the guard skipped is taken by the next restart or by §16's route; until one is written, every restart runs maintenance (AVL-13, ADR-214).
 
 1. `df -h /var/lib/riot-proxy`; `sudo du -sh /var/lib/riot-proxy/data/backups /var/lib/riot-proxy/data/ddragon /opt/ninjagoldfinch-lol`; `sudo journalctl --disk-usage`.
@@ -144,6 +150,8 @@ Levers, in order of effect: `ARCHIVE_TIMELINES=false` (a timeline averaged 62.3 
 | One rebuild at a time (default) | `JOB_KIND_LIMITS=aggregate:analytics=1,archive:offload=1` | `src/config.rs:130`, `:910` |
 | No timelines | `ARCHIVE_TIMELINES=false` | `src/config.rs:941` |
 | No incremental analytics; crawls and rank lookups queue full rebuilds as before THR-03 | `AGGREGATE_DELTA_S=0` | `src/config.rs:973`; `src/jobs/analytics.rs:106-115` |
+
+Automatically: below `DISK_MIN_FREE_MB` free the scheduler skips bulk kinds on its own (§11, DSK-10); no restart and no purge. `GET /v1/admin/jobs/queue` still lists those paused rows as ready.
 
 Without a restart: `DELETE /v1/admin/jobs?kind=archive:match&state=pending&dryRun=true` counts, then without `dryRun` deletes pending rows of one kind in 5 000-row chunks (`src/routes/admin.rs:1506-1538`; `src/jobs/scheduler.rs:830-869`); running rows are untouched. Resume by reverting the env and restarting; crawls re-enqueue the missing work on their next tick.
 
@@ -191,6 +199,8 @@ Nothing scrapes `/metrics` today (Prometheus on `ngf-mon-syd1` is planned, `docs
 | `CacheHitRatioLow` (warning) | hit+neg+stale over all reads < 70 % for 15 m (`:26-41`) | check `CACHE_TTL_OVERRIDES` and `CACHE_L1_MAX_MB`; `troubleshooting.md` §12 |
 | `UpstreamErrorRateHigh` (warning) | > 10 % of Riot calls 5xx/network for 10 m (`:43-50`) | §8 step 3 |
 | `ProxyDown` (critical) | `up{job="riot-proxy"} == 0` for 2 m (`:52-57`) | §1 |
+| `DataDirFreeLow` (warning) | `data_dir_free_bytes` under 15 GiB for 10 m | §11; bulk archiving pauses at `DISK_MIN_FREE_MB` |
+| `WalLarge` (warning) | `sqlite_wal_bytes` over 2 GiB for 30 m | §11 step 1; a long reader or stalled checkpoint keeps the WAL growing |
 
 ## 19. Analytics: deltas, rebuilds and Recompute now
 

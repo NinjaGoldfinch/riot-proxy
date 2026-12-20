@@ -569,6 +569,22 @@ async fn purge_drops_matching_entries_from_memory_and_disk() {
     );
 }
 
+/// DSK-10: `diskLow` follows the guard the stats sample feeds.
+#[tokio::test]
+async fn stats_report_whether_the_disk_guard_has_bulk_archiving_paused() {
+    let e = env().await;
+    let s = e.get("/v1/admin/stats").await.json();
+    assert_eq!(s["diskLow"], json!(false), "the test config turns the guard off");
+    e.state.stats.disk_guard.observe(0);
+    assert_eq!(e.get("/v1/admin/stats").await.json()["diskLow"], json!(false));
+
+    let e = env_with(&[("DISK_MIN_FREE_MB", "10240")]).await;
+    e.state.stats.disk_guard.observe(1);
+    assert_eq!(e.get("/v1/admin/stats").await.json()["diskLow"], json!(true));
+    e.state.stats.disk_guard.observe(u64::MAX);
+    assert_eq!(e.get("/v1/admin/stats").await.json()["diskLow"], json!(false));
+}
+
 /// STG-01: a pinned scope reads the players stored under it (production's, on
 /// staging), and nothing under the key's own scope.
 #[tokio::test]

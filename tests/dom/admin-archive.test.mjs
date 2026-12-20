@@ -62,6 +62,29 @@ test('under 5 % free: a warning with an icon here and in the health strip', asyn
   } finally { p.close(); }
 });
 
+test('while the disk guard has bulk archiving paused the Disk free tile says so (DSK-10)', async () => {
+  const saved = scene.stats;
+  scene.stats = { ...scene.stats, diskLow: true };
+  const p = await page({ key: KEY, hash: '#archive' });
+  try {
+    const tile = p.$$('#arTiles .tile').find((t) => t.textContent.includes('Disk free'));
+    assert.match(tile.querySelector('.sub').textContent, /^bulk paused · 56 % used of 115 GB$/);
+    assert.equal(tile.querySelector('.label').dataset.level, 'warning');
+  } finally { p.close(); scene.stats = saved; }
+});
+
+test('a critical disk stays critical when bulk archiving is also paused', async () => {
+  const saved = scene.stats;
+  scene.stats = { ...scene.stats, diskLow: true };
+  scene.snapshot = snapshot({ disk: { dbBytes: 100, walBytes: 0, freelistBytes: 0, freeBytes: 4, totalBytes: 100 } });
+  const p = await page({ key: KEY, hash: '#archive' });
+  try {
+    const tile = p.$$('#arTiles .tile').find((t) => t.textContent.includes('Disk free'));
+    assert.match(tile.querySelector('.sub').textContent, /^bulk paused · /);
+    assert.equal(tile.querySelector('.label').dataset.level, 'critical');
+  } finally { p.close(); scene.stats = saved; }
+});
+
 test('backups: listed with sizes; one older than 36 h is flagged; the last run is reported', async () => {
   scene.backups = {
     dir: '/data/backups', keep: 14, diskFreeBytes: 51 * 1024 ** 3,

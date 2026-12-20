@@ -5,6 +5,8 @@
 //! the space a maintenance step frees are both visible.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
@@ -80,7 +82,7 @@ pub fn wal_path(db: &Path) -> std::path::PathBuf {
     s.into()
 }
 
-fn dir_of(db: &Path) -> std::path::PathBuf {
+pub fn dir_of(db: &Path) -> std::path::PathBuf {
     match db.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => Path::new(".").to_path_buf(),
@@ -120,6 +122,91 @@ pub fn disk_space(dir: &Path) -> Result<(u64, u64), DbError> {
 /// Free bytes on `dir`'s file system; what the backup guard asks (DSK-02).
 pub fn free_bytes(dir: &Path) -> Result<u64, DbError> {
     disk_space(dir).map(|(free, _)| free)
+}
+
+/// How far above `DISK_MIN_FREE_MB` free space must climb before bulk
+/// archiving resumes (DSK-10, ADR-226): 2 GiB, so a reading that hovers
+/// around the threshold does not flap.
+pub const RESUME_MARGIN: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A change of the guard's state, as `observe` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// Free space fell under the threshold; bulk work is now paused.
+    Paused,
+    /// Free space rose above threshold + `RESUME_MARGIN`; bulk work resumes.
+    Resumed,
+}
+
+#[derive(Debug)]
+struct GuardInner {
+    min_free: u64,
+    resume_above: u64,
+    low: AtomicBool,
+}
+
+/// Whether free space on the data directory is low enough that the scheduler
+/// should not claim bulk work (DSK-10, ADR-226). In memory only: seeded at boot
+/// and fed by the slow stats sample. Cheap to clone and share.
+#[derive(Debug, Clone)]
+pub struct DiskGuard(Arc<GuardInner>);
+
+impl DiskGuard {
+    /// `min_free_mb` is `DISK_MIN_FREE_MB`; 0 turns the guard off.
+    pub fn new(min_free_mb: u32) -> Self {
+        let min_free = u64::from(min_free_mb) * 1024 * 1024;
+        Self(Arc::new(GuardInner {
+            min_free,
+            resume_above: min_free.saturating_add(RESUME_MARGIN),
+            low: AtomicBool::new(false),
+        }))
+    }
+
+    /// A guard that never pauses.
+    pub fn off() -> Self {
+        Self::new(0)
+    }
+
+    pub fn is_low(&self) -> bool {
+        self.0.low.load(Ordering::Acquire)
+    }
+
+    /// Feed one free-space reading. Logs once per transition: a warning on
+    /// entering, an info line on leaving. Between the threshold and the
+    /// resume level nothing changes.
+    pub fn observe(&self, free_bytes: u64) -> Option<Transition> {
+        let g = &*self.0;
+        if g.min_free == 0 {
+            return None;
+        }
+        if free_bytes < g.min_free {
+            if g.low
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                tracing::warn!(
+                    free_bytes,
+                    threshold_bytes = g.min_free,
+                    resume_above_bytes = g.resume_above,
+                    "disk low: bulk archiving paused"
+                );
+                return Some(Transition::Paused);
+            }
+        } else if free_bytes > g.resume_above
+            && g.low
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            tracing::info!(
+                free_bytes,
+                threshold_bytes = g.min_free,
+                resume_above_bytes = g.resume_above,
+                "disk free again: bulk archiving resumed"
+            );
+            return Some(Transition::Resumed);
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -195,5 +282,81 @@ mod tests {
             Err(DbError::Stat { .. })
         ));
         assert!(free_bytes(Path::new(".")).expect("cwd") > 0);
+    }
+
+    #[derive(Clone, Default)]
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged(f: impl FnOnce()) -> String {
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_guard_has_hysteresis_and_logs_once_per_transition() {
+        let g = DiskGuard::new(10_240); // 10 GiB, resumes above 12 GiB
+        let (high, mid, low) = (20 * GIB, 11 * GIB, GIB);
+        let log = logged(|| {
+            for free in [high, low, low, low, mid, mid, high, high, low] {
+                g.observe(free);
+            }
+        });
+        assert!(g.is_low());
+        let warns: Vec<_> = log.lines().filter(|l| l.contains("WARN")).collect();
+        let infos: Vec<_> = log.lines().filter(|l| l.contains("INFO")).collect();
+        assert_eq!(warns.len(), 2, "{log}");
+        assert_eq!(infos.len(), 1, "{log}");
+        for l in warns.iter().chain(infos.iter()) {
+            assert!(
+                l.contains("free_bytes=") && l.contains("threshold_bytes=10737418240"),
+                "{l}"
+            );
+        }
+        assert!(warns[0].contains("free_bytes=1073741824"), "{log}");
+    }
+
+    #[test]
+    fn the_guard_changes_only_outside_the_band() {
+        let g = DiskGuard::new(10_240);
+        assert_eq!(g.observe(10 * GIB), None, "exactly the threshold is not low");
+        assert!(!g.is_low());
+        assert_eq!(g.observe(10 * GIB - 1), Some(Transition::Paused));
+        assert_eq!(g.observe(12 * GIB), None, "exactly threshold + margin stays low");
+        assert!(g.is_low());
+        assert_eq!(g.observe(12 * GIB + 1), Some(Transition::Resumed));
+        assert!(!g.is_low());
+        assert_eq!(g.observe(11 * GIB), None, "the band does not pause from above");
+        assert!(!g.is_low());
+    }
+
+    #[test]
+    fn an_off_guard_never_pauses_and_never_logs() {
+        for g in [DiskGuard::off(), DiskGuard::new(0)] {
+            let log = logged(|| {
+                assert_eq!(g.observe(0), None);
+                assert_eq!(g.observe(u64::MAX), None);
+            });
+            assert!(!g.is_low());
+            assert!(log.is_empty(), "{log}");
+        }
     }
 }

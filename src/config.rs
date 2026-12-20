@@ -43,6 +43,7 @@ pub const VARS: &[&str] = &[
     "BULK_USAGE_CEILING",
     "BULK_IDLE_CEILING",
     "BULK_IDLE_AFTER_S",
+    "DISK_MIN_FREE_MB",
     "STALE_WHILE_REVALIDATE",
     "METRICS_INTERVAL_S",
     "METRICS_HISTORY_INTERVAL_S",
@@ -392,6 +393,9 @@ pub struct Config {
     /// `bulk_idle_after_s` (THR-06a). Never below `bulk_usage_ceiling`.
     pub bulk_idle_ceiling: f64,
     pub bulk_idle_after_s: u32,
+    /// Free space (MiB) on the data directory below which bulk archiving is
+    /// paused (DSK-10, ADR-226); 0 = off. Resumes above this plus 2 GiB.
+    pub disk_min_free_mb: u32,
     pub stale_while_revalidate: bool,
     pub metrics_interval_s: u32,
     pub metrics_history_interval_s: u32,
@@ -575,6 +579,7 @@ impl Config {
             ("BULK_USAGE_CEILING", s(self.bulk_usage_ceiling)),
             ("BULK_IDLE_CEILING", s(self.bulk_idle_ceiling)),
             ("BULK_IDLE_AFTER_S", s(self.bulk_idle_after_s)),
+            ("DISK_MIN_FREE_MB", s(self.disk_min_free_mb)),
             ("STALE_WHILE_REVALIDATE", s(self.stale_while_revalidate)),
             ("METRICS_INTERVAL_S", s(self.metrics_interval_s)),
             ("METRICS_HISTORY_INTERVAL_S", s(self.metrics_history_interval_s)),
@@ -941,6 +946,7 @@ impl Config {
             bulk_usage_ceiling: v.float("BULK_USAGE_CEILING", 0.8, 0.0, 1.0),
             bulk_idle_ceiling: v.float("BULK_IDLE_CEILING", DEFAULT_BULK_IDLE_CEILING, 0.0, 1.0),
             bulk_idle_after_s: v.int("BULK_IDLE_AFTER_S", 30, 0, 86_400),
+            disk_min_free_mb: v.int("DISK_MIN_FREE_MB", 10_240, 0, 1_048_576),
             stale_while_revalidate: v.bool("STALE_WHILE_REVALIDATE", true),
             metrics_interval_s: v.int("METRICS_INTERVAL_S", 5, 1, 300),
             metrics_history_interval_s: v.int("METRICS_HISTORY_INTERVAL_S", 60, 10, 3600),

@@ -66,6 +66,8 @@ insta = { version = "1.48", features = ["json"] }
 proptest = "1.11"
 tempfile = "3.27"
 tokio-test = "0.4"
+# Parses ops/prometheus-alerts.yml in a test (DSK-10); already in the lock via utoipa.
+yaml_serde = "0.10"
 tokio-tungstenite = "0.29"
 ulid = "3.0"
 wiremock = "0.6"

@@ -29,6 +29,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
 use crate::clock::Clock;
+use crate::db::disk::DiskGuard;
 use crate::db::store::{ClaimFilter, SqliteStore, Store};
 use crate::db::{Db, DbError, JobWriteStop};
 use crate::fetcher::FetchError;
@@ -55,6 +56,18 @@ pub const BACKOFF_BASE: Duration = Duration::from_secs(30);
 /// How long an idle worker sleeps when nothing is delayed or blocked (and
 /// after a failed claim). `enqueue` wakes it sooner.
 pub const IDLE_POLL: Duration = Duration::from_secs(1);
+/// While the disk is low (DSK-10, ADR-226) a claim skips laned rows at this
+/// priority or later: `ladder:collect`, the crawl's and the catch-up's
+/// `archive:match`, `ranks:lookup` and `timelines:backfill`. Interactive and
+/// depth-ranked `archive:match`, polls, `ladder:crawl`/`apex`/`walk`,
+/// `backfill:player`, analytics, maintenance and `archive:offload` sort before
+/// it and keep running.
+pub const BULK_PAUSE_FROM: i64 = crate::jobs::ladder::order::COLLECT;
+
+/// The lane-less kinds a claim skips while the disk is low: `ladder:archive`
+/// fans out the crawl's `archive:match` rows and has no lane to cut off by.
+pub const BULK_PAUSED_UNLANED: &[&str] = &[crate::jobs::kinds::LADDER_ARCHIVE];
+
 /// The shortest idle sleep, so a wake time already past cannot spin a worker.
 const MIN_IDLE: Duration = Duration::from_millis(10);
 /// How often `jobs_pending{kind}` is refreshed.
@@ -912,6 +925,8 @@ pub struct Scheduler {
     limiter: Option<Arc<Limiter>>,
     /// What each worker is doing (DEV-19).
     activity: Activity,
+    /// Whether free space is low enough to pause bulk claims (DSK-10).
+    disk: DiskGuard,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -959,7 +974,15 @@ impl Scheduler {
             handlers: Arc::new(handlers.0),
             limiter: None,
             activity: Activity::new(),
+            disk: DiskGuard::off(),
         }
+    }
+
+    /// Stop claiming bulk work while `guard` says the disk is low (DSK-10).
+    #[must_use]
+    pub fn with_disk_guard(mut self, guard: DiskGuard) -> Self {
+        self.disk = guard;
+        self
     }
 
     /// Claim around what `limiter` has no bulk room for (SCH-01).
@@ -1054,13 +1077,16 @@ impl Scheduler {
             }
             None => ClaimFilter::open(),
         }
-        .with_kind_limits(&self.queue.kind_limits);
+        .with_kind_limits(&self.queue.kind_limits)
+        .with_bulk_paused(self.disk.is_low());
         SqliteStore::new(self.db.clone()).claim_job(now_ms, &filter).await
     }
 
     /// How long an idle worker sleeps: until the next delayed row is due or
     /// the first blocked lane or method frees up, whichever is sooner
-    /// (SCH-01). With neither, [`IDLE_POLL`].
+    /// (SCH-01). With neither, [`IDLE_POLL`]. While the disk guard is low it
+    /// is never longer than [`IDLE_POLL`]: nothing wakes a worker when the
+    /// guard clears, so it looks again within a second (DSK-10).
     pub async fn idle_for(&self) -> Duration {
         let clock = Clock::now();
         let freed = self
@@ -1083,13 +1109,18 @@ impl Scheduler {
             .ok()
             .flatten()
             .map(|at| Duration::from_millis(u64::try_from(at - now_ms).unwrap_or(0)));
-        match (freed, due) {
+        let wait = match (freed, due) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
             (None, Some(b)) => b,
             (None, None) => IDLE_POLL,
-        }
-        .max(MIN_IDLE)
+        };
+        let wait = if self.disk.is_low() {
+            wait.min(IDLE_POLL)
+        } else {
+            wait
+        };
+        wait.max(MIN_IDLE)
     }
 
     /// Boot: give pending rows queued before lanes existed (V0007) their

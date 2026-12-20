@@ -604,6 +604,23 @@ fn tls_true_is_refused_now_that_built_in_tls_is_gone() {
 }
 
 #[test]
+fn disk_min_free_defaults_and_bounds() {
+    assert_eq!(load(env(&[])).disk_min_free_mb, 10_240);
+    assert_eq!(load(env(&[("DISK_MIN_FREE_MB", "0")])).disk_min_free_mb, 0);
+    assert_eq!(
+        load(env(&[("DISK_MIN_FREE_MB", "1048576")])).disk_min_free_mb,
+        1_048_576
+    );
+    for bad in ["1048577", "-1"] {
+        let errs = errors(env(&[("DISK_MIN_FREE_MB", bad)]));
+        assert!(
+            errs.iter().any(|e| e.starts_with("DISK_MIN_FREE_MB:")),
+            "{bad}: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn idle_bulk_ceiling_defaults_and_bounds() {
     let c = load(env(&[]));
     assert_eq!(c.bulk_idle_ceiling, 0.95);

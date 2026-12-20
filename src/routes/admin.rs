@@ -923,6 +923,9 @@ pub struct AdminStats {
     /// Free space on the data directory's file system, as the service sees it.
     disk_free_bytes: u64,
     disk_total_bytes: u64,
+    /// True while free space on the data directory is under `DISK_MIN_FREE_MB`
+    /// and bulk archiving is paused (DSK-10); clears above the threshold + 2 GiB.
+    disk_low: bool,
     /// When the counts (`fast`, read with the request) and the timelines count,
     /// archive bytes and disk readings (`slow`, sampled) were read, unix ms (ADM-02).
     sampled_at: crate::stats::SampledAt,
@@ -963,7 +966,8 @@ pub struct ArchiveBodies {
     description = "`archivedMatches` counts the whole archive, which is not key-scoped: match ids are not \
                    encrypted, so it survives a key rotation. `trackedPlayers` is scoped to the current key and \
                    reads zero right after one. The `db*`, `wal*` and `disk*` fields are the SQLite file, its \
-                   write-ahead log and free list, and the data directory's file system (DSK-01). The match and \
+                   write-ahead log and free list, and the data directory's file system (DSK-01). `diskLow` is true \
+                   while free space is under `DISK_MIN_FREE_MB` and bulk archiving is paused (DSK-10). The match and \
                    player counts are read with the request; the disk readings are sampled in the background with \
                    each history point (`METRICS_HISTORY_INTERVAL_S`, a minute by default), and `archivedTimelines`, \
                    the archive's bytes, `archiveBodies` and `archivePack*` every `ARCHIVE_STATS_INTERVAL_S` (an \
@@ -1006,6 +1010,7 @@ async fn stats(State(state): State<AppState>, Extension(_c): Who) -> Response {
         db_freelist_pages: disk.freelist_pages,
         disk_free_bytes: disk.disk_free_bytes,
         disk_total_bytes: disk.disk_total_bytes,
+        disk_low: state.stats.disk_guard.is_low(),
         sampled_at: crate::stats::SampledAt {
             fast: now,
             slow: slow_at,
