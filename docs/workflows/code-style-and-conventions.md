@@ -36,7 +36,7 @@ Run `just lint` before pushing; it is exactly what CI runs.
 
 - No blocking calls in async functions. SQLite goes through `Db::write` and `Db::read` (a dedicated writer thread and a reader pool, `src/db/mod.rs`); the limiter's `std::sync::Mutex` is never held across an `.await`.
 - Timestamps are unix milliseconds in `INTEGER` columns; JSON bodies are `TEXT`; match and timeline bodies are zstd `BLOB`s.
-- Migrations are forward-only SQL files `src/db/migrations/V<nnnn>__<name>.sql` (refinery naming, ADR-010); see [adding-a-migration.md](./adding-a-migration.md).
+- Migrations are forward-only SQL files `src/db/migrations/V<nnnn>__<name>.sql` (refinery naming, ADR-010); see [adding-a-migration.md](./adding-a-migration.md). A shipped one is never changed (CLAUDE.md, "Database migrations"); `src/db/migration-checksums.txt` and its test enforce it.
 
 ## Logging
 
@@ -78,4 +78,4 @@ Never invent them. Every header, route, status code and TTL comes from `docs/des
 
 ---
 **Sources:** `CLAUDE.md`, `docs/IMPLEMENTATION.md` §0.1–0.6, `rustfmt.toml`, `clippy.toml`, `Cargo.toml` `[lints.clippy]`, `.github/workflows/ci.yml`, `src/app.rs:L257-L282`, `.github/PULL_REQUEST_TEMPLATE.md`, `PROGRESS.md` (Owner review at the P0 gate; Notes for the next task)
-**Last verified:** 2026-12-17 against commit `fdbb53d`
+**Last verified:** 2026-12-28 against commit `86b31af`

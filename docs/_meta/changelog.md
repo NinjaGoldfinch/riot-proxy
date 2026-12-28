@@ -2,6 +2,10 @@
 
 Dated log of changes to this documentation set. One line per change; the newest first.
 
+## 2026-12-28
+
+- MIG-01 (ADR-227): shipped migrations are guarded. New `REVIEW_RULES.md`; `workflows/adding-a-migration.md` and `data/migrations.md` replace the refinery TODO with the verified behaviour, add the checksum line and the numbering rule; `workflows/code-style-and-conventions.md`, `reference/faq.md` and `README.md` re-verified (they cite `CLAUDE.md`, or link the new page); `_meta/gaps.md` drops the refinery row.
+
 ## 2026-12-17
 
 - DSK-08 (ADR-225): `WAL_SIZE_LIMIT_MB` caps the SQLite WAL with `journal_size_limit` on the writer; maintenance retries the TRUNCATE checkpoint and reports `walTruncated`; the archive byte-sum pass reads in chunks. `operations/runbook.md` §11 and `operations/troubleshooting.md` describe the cap; `api/endpoints-admin.md` notes `lastRun.walTruncated`. Pages citing `src/config.rs`, `src/config/tests.rs`, `src/cli/*`, `src/db/mod.rs`, `src/db/tests.rs`, `src/jobs/maintenance.rs`, `src/archive/matches.rs`, `src/stats.rs`, `src/routes/health.rs`, `tests/maintenance.rs` or `.env.example` were re-verified against `fdbb53d` (footers refreshed; `development-setup.md` `BACKUP_KEEP` citation moved to `src/config.rs:954`).
@@ -109,4 +113,4 @@ Dated log of changes to this documentation set. One line per change; the newest 
 
 ---
 **Sources:** this documentation set
-**Last verified:** 2026-12-17 against commit `fdbb53d`
+**Last verified:** 2026-12-28 against commit `86b31af`

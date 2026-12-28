@@ -1,6 +1,6 @@
 # Migrations
 
-How schema migrations are written, applied and recorded, the complete list V0001 to V0034 (V0031 is reserved for LAD-02), and what to expect from the expensive ones in production. The resulting tables are in [schema.md](schema.md) and [schema-analytics.md](schema-analytics.md); the procedure for adding one is in [../workflows/adding-a-migration.md](../workflows/adding-a-migration.md).
+How schema migrations are written, applied and recorded, the complete list V0001 to V0034 (there is no V0031), and what to expect from the expensive ones in production. The resulting tables are in [schema.md](schema.md) and [schema-analytics.md](schema-analytics.md); the procedure for adding one is in [../workflows/adding-a-migration.md](../workflows/adding-a-migration.md).
 
 ## How they run
 
@@ -11,7 +11,7 @@ How schema migrations are written, applied and recorded, the complete list V0001
 - **Forward only.** There are no down migrations. A schema change SQLite cannot express as `ALTER` is done as copy into `<table>_vNN`, `DROP`, `RENAME` (V0013, V0017, V0020, V0021, V0025, V0029 follow this pattern). Rollback is restoring a backup, below.
 - **History.** refinery records each version in `refinery_schema_history(version, name, applied_on, checksum)`, one row per applied file; `applied_on` is an ISO timestamp (dev database `sqlite_master`). The `checksum` column is what lets refinery notice an edited file, so never edit a merged migration; add a new one.
 
-> **TODO (unverified):** what refinery does when an applied file's checksum no longer matches (abort or warn) is the crate's default behaviour; `src/db/mod.rs:589-593` sets only `set_grouped(true)` and the repo has no test for a divergent file.
+- **A changed file is refused.** refinery-core 0.9.2 has `abort_divergent` and `abort_missing` on (`src/runner.rs:240-241`): an edited or renamed applied file stops the database from opening (`DivergentVersion`), and so does a missing one or a new one numbered below an applied one (`MissingVersion`, `src/traits/mod.rs`). `src/db/migration-checksums.txt` and its test catch this before merge ([../workflows/adding-a-migration.md](../workflows/adding-a-migration.md#shipped-migrations-are-frozen)).
 
 - **Postgres.** `PgStore::migrate` returns `DbError::PostgresUnimplemented` (`src/db/store.rs:213-247`); the SQL is SQLite-only (partial indexes, `WITHOUT ROWID`).
 
@@ -84,14 +84,15 @@ There is no down migration. To return to an older binary whose schema predates a
 
 ## Writing a new one
 
-1. Name it `V00NN__<slug>.sql` with the next number; check `origin/main` first, other branches may have taken it (`docs/DECISIONS.md:51`).
+1. Name it `V00NN__<slug>.sql` with the next number; check `origin/main` first, other branches may have taken it (`docs/DECISIONS.md:51`). Number it above the newest saved line in `src/db/migration-checksums.txt`.
 2. Open with a comment naming the task and ADR, as every existing file does (`V0023:1`).
 3. Prefer `ALTER TABLE … ADD COLUMN` and `CREATE INDEX`; added columns are absent from existing records and read as NULL without touching the row (`V0023:32-36`). Rebuild only when SQLite cannot alter (a constraint, `WITHOUT ROWID`), copying in key order.
 4. Backfill derived rows in the migration only when a rebuild would not (V0015, V0026), and test the backfill equals a rebuild (`src/db/tests.rs`).
 5. Add a `src/db/tests.rs` case seeded at the previous version, and note the production cost in the ADR.
+6. Append the line the checksum test prints to `src/db/migration-checksums.txt`.
 
 The full procedure, with the test and ADR steps, is in [../workflows/adding-a-migration.md](../workflows/adding-a-migration.md).
 
 ---
 **Sources:** `src/db/mod.rs:L23-L25`, `src/db/mod.rs:L154-L221`, `src/db/mod.rs:L521-L525`, `src/db/store.rs:L213-L247`, `src/cli/mod.rs:L153-L185`, `src/cli/serve.rs:L90-L92,L109-L112`, `src/db/migrations/V0001__init.sql` to `V0029__analytics_counted.sql`, `docs/thr/THR-03-plan.md`, `docs/DECISIONS.md:L15-L17`, `docs/DECISIONS.md:L51`, `docs/DECISIONS.md:L1388`, `docs/DECISIONS.md:L1700`, `docs/DECISIONS.md:L1714`, `docs/DECISIONS.md:L1776`, `docs/DECISIONS.md:L1841`, `docs/flt/FLT-03-plan.md:L573`, `PROGRESS.md:L10-L365`, `docs/design/12-object-storage-and-hosting.md:L159-L162`, `deploy/README.md:L222-L270`, `docs/_meta/scratch/persistence.md`
-**Last verified:** 2026-12-17 against commit `fdbb53d`
+**Last verified:** 2026-12-28 against commit `86b31af`

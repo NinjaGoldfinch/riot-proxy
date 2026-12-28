@@ -55,6 +55,7 @@ riot-proxy is the single Rust binary that stands between the ninjagoldfinch.lol 
 - [testing.md](./workflows/testing.md)
 - [release-process.md](./workflows/release-process.md) and [ci.md](./workflows/ci.md)
 - [code-style-and-conventions.md](./workflows/code-style-and-conventions.md)
+- [REVIEW_RULES.md](./REVIEW_RULES.md): the rules plan and pull request reviewers apply
 
 ### Deployment
 - [overview.md](./deployment/overview.md), [install.md](./deployment/install.md), [configuration.md](./deployment/configuration.md)
@@ -94,4 +95,4 @@ riot-proxy is the single Rust binary that stands between the ninjagoldfinch.lol 
 
 ---
 **Sources:** this documentation set; `README.md`; `docs/design/README.md`
-**Last verified:** 2026-12-17 against commit `fdbb53d`
+**Last verified:** 2026-12-28 against commit `86b31af`

@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, params};
 
 use super::*;
+use crate::archive::facts::{self, Fact};
+use crate::archive::matches::{self, ZSTD_LEVEL};
 
 fn open_temp(readers: usize) -> (tempfile::TempDir, Db) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -273,44 +276,126 @@ async fn archive_indexes_exist() {
     }
 }
 
-/// A database created at V0001 (P0–P4) upgrades in place and keeps its rows.
+/// A database created at V0001 (P0–P4) upgrades in place and keeps every row of
+/// every V0001 table. Columns a later migration added (V0007, V0009) are NULL:
+/// boot fills the job lanes, not `Db::open`.
 #[tokio::test]
 async fn a_v1_database_upgrades_to_v2_and_keeps_its_data() {
+    const KEPT: [(&str, usize); 5] = [
+        (
+            "SELECT id, name, key_sha256, scopes, quota_per_min, created_at, revoked_at FROM consumers ORDER BY id",
+            2,
+        ),
+        (
+            "SELECT key, body, status, content_at, soft_expires, hard_expires FROM cache ORDER BY key",
+            4,
+        ),
+        (
+            "SELECT scope, windows, frozen_until, updated_at FROM limiter_state ORDER BY scope",
+            2,
+        ),
+        (
+            "SELECT id, kind, dedupe_key, priority, payload, state, attempts, run_after, claimed_at, finished_at,
+                    error FROM jobs ORDER BY id",
+            6,
+        ),
+        ("SELECT at, point FROM metrics_history ORDER BY at", 2),
+    ];
+    let cached: [(&str, &[u8]); 4] = [
+        ("k1:account:oc1:a", br#"{"gameName":"Made Up","tagLine":"OC"}"#),
+        ("k1:league:oc1:a", br#"[{"tier":"GOLD","rank":"II"}]"#),
+        ("k1:summoner:oc1:a", br#"{"summonerLevel":321}"#),
+        ("k1:summoner:oc1:gone", br#"{"status":{"status_code":404}}"#),
+    ];
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("riot-proxy.db");
-    {
+    let before = {
         let mut conn = Connection::open(&path).expect("open");
         embedded::migrations::runner()
             .set_grouped(true)
             .set_target(refinery::Target::Version(1))
             .run(&mut conn)
             .expect("V0001 only");
-        conn.execute(
-            "INSERT INTO consumers (id, name, key_sha256, scopes, created_at) VALUES ('c1', 'old', x'01', '[\"read\"]', 0)",
-            [],
+        conn.execute_batch(
+            r#"INSERT INTO consumers (id, name, key_sha256, scopes, quota_per_min, created_at, revoked_at) VALUES
+                 ('c1', 'site', x'01', '["read","admin"]', 1200, 1700000000000, NULL),
+                 ('c2', 'old-bot', x'02', '["read"]', 600, 1690000000000, 1695000000000);
+               INSERT INTO limiter_state (scope, windows, frozen_until, updated_at) VALUES
+                 ('app:oc1', '[{"limit":20,"seconds":1,"count":3,"reset_at":1700000001000}]', NULL, 1700000000000),
+                 ('method:sea:match.byId', '[{"limit":2000,"seconds":10,"count":2000,"reset_at":1700000010000}]',
+                  1700000010000, 1700000000500);
+               INSERT INTO jobs (id, kind, dedupe_key, priority, payload, state, attempts, run_after, claimed_at,
+                                 finished_at, error) VALUES
+                 ('j1', 'archive:match', 'OC1_900000001', 200, '{"matchId":"OC1_900000001","fetchTimeline":true}',
+                  'pending', 0, 1700000000000, NULL, NULL, NULL),
+                 ('j2', 'poll:matches', 'made-up-a', 10, '{"platform":"oc1","puuid":"made-up-a"}',
+                  'running', 1, 1700000000000, 1700000000100, NULL, NULL),
+                 ('j3', 'ladder:walk', 'walk-1', 100,
+                  '{"crawlId":"c","platform":"oc1","queue":"RANKED_SOLO_5x5","tier":"DIAMOND","division":"I"}',
+                  'done', 1, 1700000000000, 1700000000100, 1700000000900, NULL),
+                 ('j4', 'ladder:collect', 'collect-1', 100,
+                  '{"crawlId":"c","platform":"oc1","queue":"RANKED_SOLO_5x5","puuids":["made-up-a"],"offset":0}',
+                  'failed', 5, 1700000000000, 1700000000100, 1700000000900, 'upstream 503'),
+                 ('j5', 'backfill:player', 'made-up-b', 50, '{"platform":"oc1","puuid":"made-up-b"}',
+                  'pending', 2, 1700000009000, NULL, NULL, 'rate limited'),
+                 ('j6', 'archive:match', 'OC1_900000002', 30000, '{"matchId":"OC1_900000002"}',
+                  'done', 1, 1700000000000, 1700000000100, 1700000000200, NULL);
+               INSERT INTO metrics_history (at, point) VALUES
+                 (1700000000000, '{"requests":10}'), (1700000060000, '{"requests":25}');"#,
         )
-        .expect("row");
-        let tables: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'matches'",
-                [],
-                |r| r.get(0),
+        .expect("seed");
+        for (i, (key, body)) in cached.iter().enumerate() {
+            let status = if key.ends_with("gone") { 404 } else { 200 };
+            let at = 1_700_000_000_000_i64 + i as i64;
+            conn.execute(
+                "INSERT INTO cache (key, body, status, content_at, soft_expires, hard_expires)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    key,
+                    zstd::encode_all(*body, ZSTD_LEVEL).expect("zstd"),
+                    status,
+                    at,
+                    at + 60_000,
+                    at + 3_600_000
+                ],
             )
-            .expect("count");
-        assert_eq!(tables, 0, "V0001 has no archive yet");
-    }
+            .expect("cache row");
+        }
+        assert!(
+            rows(&conn, "SELECT 1 FROM sqlite_master WHERE name = 'matches'").is_empty(),
+            "V0001 has no archive yet"
+        );
+        snapshot(&conn, &KEPT)
+    };
     let db = Db::open(&path, 1).expect("upgrade");
     assert!(names(&db, "table").await.contains(&"matches".to_string()));
-    let (name, versions): (String, i64) = db
+    let (after, bodies, added, versions) = db
         .read(|c| {
             Ok::<_, DbError>((
-                c.query_row("SELECT name FROM consumers WHERE id = 'c1'", [], |r| r.get(0))?,
-                c.query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| r.get(0))?,
+                snapshot(c, &KEPT),
+                rows(c, "SELECT body FROM cache ORDER BY key"),
+                rows(
+                    c,
+                    "SELECT fetched_at FROM cache UNION ALL SELECT lane FROM jobs UNION ALL SELECT method FROM jobs",
+                ),
+                c.query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
             ))
         })
         .await
         .expect("read");
-    assert_eq!((name.as_str(), versions), ("old", 33));
+    assert_eq!(after, before);
+    let bodies: Vec<Vec<u8>> = bodies
+        .iter()
+        .map(|r| match &r[0] {
+            Value::Blob(b) => zstd::decode_all(b.as_slice()).expect("zstd"),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(bodies, cached.map(|(_, body)| body.to_vec()));
+    assert_eq!(added, vec![vec![Value::Null]; 4 + 6 + 6]);
+    assert_eq!(versions, embedded_count());
 }
 
 /// V0015 (SITE-08, ADR-123) backfills the slices aggregated before it, as the
@@ -2463,4 +2548,871 @@ async fn a_caller_bound_write_answers_its_caller_like_any_write() {
         .expect("write");
     assert_eq!(n, 42);
     assert!(!undone.load(Ordering::SeqCst));
+}
+
+// ── MIG-01: shipped migrations and old databases ───────────────────────────
+
+/// The rows a SELECT returns, as SQLite holds them.
+fn rows(c: &Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut stmt = c.prepare(sql).expect(sql);
+    let columns = stmt.column_count();
+    stmt.query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
+        .expect(sql)
+        .collect::<Result<_, _>>()
+        .expect(sql)
+}
+
+/// [`rows`] for each query, each checked to return the number of rows given,
+/// so a before-and-after comparison cannot pass on nothing.
+fn snapshot(c: &Connection, queries: &[(&str, usize)]) -> Vec<Vec<Vec<Value>>> {
+    queries
+        .iter()
+        .map(|(sql, expected)| {
+            let got = rows(c, sql);
+            assert_eq!(got.len(), *expected, "{sql}");
+            got
+        })
+        .collect()
+}
+
+/// A one-column text SELECT.
+fn texts(c: &Connection, sql: &str) -> Vec<String> {
+    rows(c, sql)
+        .into_iter()
+        .map(|mut r| match r.remove(0) {
+            Value::Text(t) => t,
+            other => panic!("{sql}: {other:?}"),
+        })
+        .collect()
+}
+
+fn embedded_count() -> i64 {
+    embedded::migrations::runner().get_migrations().len() as i64
+}
+
+const CHECKSUM_FILE: &str = "src/db/migration-checksums.txt";
+
+/// `V0001__init <checksum>` as (version, name, checksum).
+fn parse_saved_line(line: &str) -> Option<(i32, &str, u64)> {
+    let mut fields = line.split_whitespace();
+    let (migration, checksum) = (fields.next()?, fields.next()?);
+    let (version, name) = migration.strip_prefix('V')?.split_once("__")?;
+    let padded = version.len() >= 4 && version.bytes().all(|b| b.is_ascii_digit());
+    if fields.next().is_some() || !padded || name.is_empty() {
+        return None;
+    }
+    Some((version.parse().ok()?, name, checksum.parse().ok()?))
+}
+
+/// Everything wrong between the saved checksums and the embedded migrations,
+/// each with what to do about it (CLAUDE.md, Database migrations). `embedded`
+/// is (version, name, checksum) and may hold two files of one version.
+fn migration_problems(saved: &str, embedded: &[(i32, String, u64)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    // (version, name, checksum, line number)
+    let mut lines: Vec<(i32, &str, u64, usize)> = Vec::new();
+    for (i, line) in saved.lines().enumerate() {
+        let (number, line) = (i + 1, line.trim());
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((version, name, checksum)) = parse_saved_line(line) else {
+            problems.push(format!(
+                "{CHECKSUM_FILE} line {number} is not `V<nnnn>__<name> <checksum>`: {line:?}. Fix that line."
+            ));
+            continue;
+        };
+        if let Some(first) = lines.iter().find(|l| l.0 == version) {
+            problems.push(format!(
+                "{CHECKSUM_FILE} line {number} repeats V{version:04}, saved on line {}. Keep one line per \
+                 migration.",
+                first.3
+            ));
+            continue;
+        }
+        if let Some(newer) = lines.iter().map(|l| l.0).max().filter(|v| *v > version) {
+            problems.push(format!(
+                "{CHECKSUM_FILE} line {number} is out of order: V{version:04} comes after V{newer:04}. Keep the \
+                 lines ascending."
+            ));
+        }
+        lines.push((version, name, checksum, number));
+    }
+
+    let shipped = |version: i32, name: &str| embedded.iter().any(|m| m.0 == version && m.1 == name);
+    for &(version, name, checksum, _) in &lines {
+        let id = format!("V{version:04}__{name}");
+        match embedded.iter().find(|m| m.0 == version && m.1 == name) {
+            None => problems.push(format!(
+                "{id} was removed or renamed after it shipped. Restore it from main and put the change in a new \
+                 migration (CLAUDE.md, Database migrations)."
+            )),
+            Some(m) if m.2 != checksum => problems.push(format!(
+                "{id} changed after it shipped. Restore it with git checkout origin/main -- \
+                 src/db/migrations/{id}.sql and put the change in a new migration."
+            )),
+            Some(_) => {}
+        }
+    }
+
+    let newest = lines.iter().map(|l| l.0).max();
+    for (version, name, checksum) in embedded {
+        if lines.iter().any(|l| l.0 == *version && l.1 == name) {
+            continue;
+        }
+        // A rename (the saved name is gone and one file has its number) is
+        // reported above, once.
+        let renamed = lines.iter().any(|l| l.0 == *version && !shipped(l.0, l.1))
+            && embedded.iter().filter(|m| m.0 == *version).count() == 1;
+        if renamed {
+            continue;
+        }
+        let id = format!("V{version:04}__{name}");
+        problems.push(match newest {
+            Some(newest) if *version <= newest => format!(
+                "{id} is numbered below the newest shipped migration V{newest:04}; refinery refuses it on any \
+                 database already past V{newest:04}. Renumber it to V{:04}.",
+                newest + 1
+            ),
+            _ => format!(
+                "New migration {id} has no saved checksum. Append this line to {CHECKSUM_FILE}: {id} {checksum}"
+            ),
+        });
+    }
+    problems
+}
+
+#[test]
+fn shipped_migrations_match_their_saved_checksums() {
+    let mut embedded: Vec<(i32, String, u64)> = embedded::migrations::runner()
+        .get_migrations()
+        .iter()
+        .map(|m| (m.version(), m.name().to_string(), m.checksum()))
+        .collect();
+    embedded.sort();
+    let problems = migration_problems(include_str!("migration-checksums.txt"), &embedded);
+    assert!(problems.is_empty(), "\n{}\n", problems.join("\n"));
+}
+
+fn made_up(migrations: &[(i32, &str, u64)]) -> Vec<(i32, String, u64)> {
+    migrations
+        .iter()
+        .map(|&(v, n, c)| (v, n.to_string(), c))
+        .collect()
+}
+
+#[test]
+fn saved_checksums_that_match_have_no_problems() {
+    let saved = "# a comment\n\nV0001__a 11\nV0003__c 33\n";
+    assert_eq!(
+        migration_problems(saved, &made_up(&[(1, "a", 11), (3, "c", 33)])),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_removed_migration_is_reported() {
+    assert_eq!(
+        migration_problems("V0001__a 11\nV0002__b 22\n", &made_up(&[(1, "a", 11)])),
+        [
+            "V0002__b was removed or renamed after it shipped. Restore it from main and put the change in a new \
+             migration (CLAUDE.md, Database migrations)."
+        ]
+    );
+}
+
+#[test]
+fn a_renamed_migration_is_reported_once() {
+    assert_eq!(
+        migration_problems("V0001__a 11\n", &made_up(&[(1, "z", 11)])),
+        [
+            "V0001__a was removed or renamed after it shipped. Restore it from main and put the change in a new \
+             migration (CLAUDE.md, Database migrations)."
+        ]
+    );
+}
+
+#[test]
+fn a_changed_migration_is_reported() {
+    assert_eq!(
+        migration_problems("V0001__a 11\n", &made_up(&[(1, "a", 12)])),
+        [
+            "V0001__a changed after it shipped. Restore it with git checkout origin/main -- \
+             src/db/migrations/V0001__a.sql and put the change in a new migration."
+        ]
+    );
+}
+
+#[test]
+fn a_new_migration_below_the_newest_saved_one_is_reported() {
+    assert_eq!(
+        migration_problems(
+            "V0001__a 11\nV0034__c 33\n",
+            &made_up(&[(1, "a", 11), (31, "b", 22), (34, "c", 33)])
+        ),
+        [
+            "V0031__b is numbered below the newest shipped migration V0034; refinery refuses it on any database \
+             already past V0034. Renumber it to V0035."
+        ]
+    );
+}
+
+#[test]
+fn a_second_file_with_a_shipped_number_is_told_to_renumber() {
+    assert_eq!(
+        migration_problems("V0034__a 11\n", &made_up(&[(34, "a", 11), (34, "b", 22)])),
+        [
+            "V0034__b is numbered below the newest shipped migration V0034; refinery refuses it on any database \
+             already past V0034. Renumber it to V0035."
+        ]
+    );
+}
+
+#[test]
+fn a_new_migration_is_told_which_line_to_append() {
+    assert_eq!(
+        migration_problems("V0001__a 11\n", &made_up(&[(1, "a", 11), (2, "b", 22)])),
+        [
+            "New migration V0002__b has no saved checksum. Append this line to src/db/migration-checksums.txt: \
+             V0002__b 22"
+        ]
+    );
+}
+
+#[test]
+fn an_unsorted_checksum_file_is_reported() {
+    assert_eq!(
+        migration_problems(
+            "V0002__b 22\nV0001__a 11\n",
+            &made_up(&[(1, "a", 11), (2, "b", 22)])
+        ),
+        [
+            "src/db/migration-checksums.txt line 2 is out of order: V0001 comes after V0002. Keep the lines \
+             ascending."
+        ]
+    );
+}
+
+#[test]
+fn a_duplicated_checksum_line_is_reported() {
+    assert_eq!(
+        migration_problems("V0001__a 11\nV0001__a 11\n", &made_up(&[(1, "a", 11)])),
+        [
+            "src/db/migration-checksums.txt line 2 repeats V0001, saved on line 1. Keep one line per migration."
+        ]
+    );
+}
+
+#[test]
+fn an_unparsable_checksum_line_is_reported_with_the_rest() {
+    assert_eq!(
+        migration_problems("# c\nV0001__a eleven\nV0002__b 23\n", &made_up(&[(2, "b", 22)])),
+        [
+            "src/db/migration-checksums.txt line 2 is not `V<nnnn>__<name> <checksum>`: \"V0001__a eleven\". Fix \
+             that line.",
+            "V0002__b changed after it shipped. Restore it with git checkout origin/main -- \
+             src/db/migrations/V0002__b.sql and put the change in a new migration.",
+        ]
+    );
+}
+
+/// Made-up match ids for the three fixtures.
+const SEEDED: [&str; 3] = ["OC1_900000001", "OC1_900000002", "KR_900000003"];
+
+struct SeededMatch {
+    id: &'static str,
+    body: Vec<u8>,
+    timeline: Option<Vec<u8>>,
+}
+
+/// A redacted fixture match (and its timeline) under made-up ids and puuids.
+fn made_up_match(number: usize, body: &str, timeline: Option<&str>) -> SeededMatch {
+    let parsed: serde_json::Value = serde_json::from_str(body).expect("fixture");
+    let text = |v: &serde_json::Value| v.as_str().expect("fixture string").to_string();
+    let original = text(&parsed["metadata"]["matchId"]);
+    let puuids: Vec<String> = parsed["metadata"]["participants"]
+        .as_array()
+        .expect("participants")
+        .iter()
+        .map(text)
+        .collect();
+    let id = SEEDED[number - 1];
+    let digits = |id: &str| id.split_once('_').expect("match id").1.to_string();
+    let rewrite = |mut s: String| {
+        s = s.replace(&digits(&original), &digits(id));
+        for (i, puuid) in puuids.iter().enumerate() {
+            s = s.replace(puuid.as_str(), &format!("made-up-{number}-{:02}", i + 1));
+        }
+        s.into_bytes()
+    };
+    SeededMatch {
+        id,
+        body: rewrite(body.to_string()),
+        timeline: timeline.map(|t| rewrite(t.to_string())),
+    }
+}
+
+/// Seed players, matches, timelines and facts through V0002's columns only, as
+/// a P5 binary left them: rune pages in the keyed object shape (ADR-139) and
+/// facts at version 1.
+fn seed_archive(conn: &Connection) -> Vec<SeededMatch> {
+    let seeded = vec![
+        made_up_match(
+            1,
+            include_str!("../../tests/fixtures/builds/OC1_706102889.match.json"),
+            Some(include_str!(
+                "../../tests/fixtures/builds/OC1_706102889.timeline.json"
+            )),
+        ),
+        made_up_match(
+            2,
+            include_str!("../../tests/fixtures/builds/OC1_711969250.match.json"),
+            Some(include_str!(
+                "../../tests/fixtures/builds/OC1_711969250.timeline.json"
+            )),
+        ),
+        made_up_match(3, include_str!("../../tests/fixtures/matches/remake.json"), None),
+    ];
+    conn.execute_batch(
+        r#"INSERT INTO players (key_scope, puuid, platform, game_name, tag_line, tracked, last_seen_match_id,
+                                backfill_state, last_rank, in_game_id, updated_at) VALUES
+             ('s', 'made-up-1-01', 'oc1', 'Made Up One', 'OC', 1, 'OC1_900000001',
+              '{"done":false,"cursor":100,"limit":500}', '{"tier":"DIAMOND","rank":"I","lp":40}', 77, 1000),
+             ('s', 'made-up-2-01', 'oc1', 'Made Up Two', 'OC', 0, NULL, NULL, NULL, NULL, 2000),
+             ('s', 'made-up-3-01', 'kr', NULL, NULL, 0, NULL, '{"done":true}', NULL, NULL, 3000);"#,
+    )
+    .expect("players");
+    for (i, m) in seeded.iter().enumerate() {
+        let meta = matches::extract(&m.body).expect("meta");
+        conn.execute(
+            "INSERT INTO matches (match_id, region, patch, queue_id, game_end_ms, body_zstd, body_size, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                m.id,
+                if m.id.starts_with("KR_") { "asia" } else { "sea" },
+                meta.patch,
+                meta.queue_id,
+                meta.game_end_ms,
+                zstd::encode_all(m.body.as_slice(), ZSTD_LEVEL).expect("zstd"),
+                m.body.len() as i64,
+                1000 + i as i64,
+            ],
+        )
+        .expect("match");
+        if let Some(timeline) = &m.timeline {
+            conn.execute(
+                "INSERT INTO timelines (match_id, body_zstd) VALUES (?1, ?2)",
+                params![
+                    m.id,
+                    zstd::encode_all(timeline.as_slice(), ZSTD_LEVEL).expect("zstd")
+                ],
+            )
+            .expect("timeline");
+        }
+        for f in facts::extract(&m.body).expect("facts") {
+            let runes = f.runes.as_ref().map(|r| {
+                serde_json::json!({"primaryStyle": r.primary_style, "keystone": r.keystone, "subStyle": r.sub_style,
+                                   "perks": r.perks, "statPerks": r.stat_perks})
+                .to_string()
+            });
+            conn.execute(
+                "INSERT INTO match_facts (match_id, key_scope, puuid, team_id, position, champion_id, win, kills,
+                   deaths, assists, items, runes, summoners, facts_version)
+                 VALUES (?1, 's', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
+                params![
+                    m.id,
+                    f.puuid,
+                    f.team_id,
+                    f.position,
+                    f.champion_id,
+                    f.win,
+                    f.kills,
+                    f.deaths,
+                    f.assists,
+                    f.items_json(),
+                    runes,
+                    f.summoners_json()
+                ],
+            )
+            .expect("fact");
+        }
+    }
+    seeded
+}
+
+/// Every V0002 column of the archive and its players.
+const ARCHIVE_KEPT: [(&str, usize); 4] = [
+    (
+        "SELECT key_scope, puuid, platform, game_name, tag_line, tracked, last_seen_match_id, backfill_state,
+                last_rank, in_game_id, updated_at FROM players ORDER BY puuid",
+        3,
+    ),
+    (
+        "SELECT match_id, region, patch, queue_id, game_end_ms, body_zstd, body_size, archived_at
+           FROM matches ORDER BY match_id",
+        3,
+    ),
+    ("SELECT match_id, body_zstd FROM timelines ORDER BY match_id", 2),
+    (
+        "SELECT match_id, key_scope, puuid, team_id, position, champion_id, win, kills, deaths, assists, items,
+                runes, summoners, facts_version FROM match_facts ORDER BY match_id, puuid",
+        30,
+    ),
+];
+
+/// The stored match and timeline bodies decompress to what was seeded.
+fn assert_bodies(c: &Connection, seeded: &[SeededMatch]) {
+    let body = |table: &str, id: &str| -> Option<Vec<u8>> {
+        c.query_row(
+            &format!("SELECT body_zstd FROM {table} WHERE match_id = ?1"),
+            [id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .expect("body")
+        .map(|b| zstd::decode_all(b.as_slice()).expect("zstd"))
+    };
+    for m in seeded {
+        assert_eq!(body("matches", m.id).as_ref(), Some(&m.body), "{}", m.id);
+        assert_eq!(body("timelines", m.id), m.timeline, "{}", m.id);
+    }
+}
+
+fn table_ddl(c: &Connection, table: &str) -> String {
+    c.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [table], |r| {
+        r.get(0)
+    })
+    .expect(table)
+}
+
+fn row_count(c: &Connection, table: &str) -> i64 {
+    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .expect(table)
+}
+
+/// A fact row as `match_facts` should hold it after a re-extraction.
+fn stored_fact(match_id: &str, f: &Fact) -> Vec<Value> {
+    vec![
+        match_id.to_string().into(),
+        f.puuid.clone().into(),
+        f.team_id.into(),
+        f.position.clone().into(),
+        f.champion_id.into(),
+        f.win.into(),
+        f.kills.into(),
+        f.deaths.into(),
+        f.assists.into(),
+        f.items_json().into(),
+        f.runes_json().into(),
+        f.summoners_json().into(),
+        f.cs.into(),
+        f.gold.into(),
+        f.damage.into(),
+        f.vision.into(),
+        facts::FACTS_VERSION.into(),
+        Value::Null,
+    ]
+}
+
+/// MIG-01: an archive written at V0002 upgrades through every later migration
+/// with its players, matches, timelines and facts as they were. V0004 and
+/// V0005 replace V0002's ladder and champion tables, which nothing had written
+/// (ADR-054, ADR-056), so their rows do not survive; the ladder is proven from
+/// V0005 below.
+#[tokio::test]
+async fn an_archive_from_v0002_upgrades_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("riot-proxy.db");
+    let (seeded, before) = {
+        let mut conn = Connection::open(&path).expect("open");
+        embedded::migrations::runner()
+            .set_grouped(true)
+            .set_target(refinery::Target::Version(2))
+            .run(&mut conn)
+            .expect("to V0002");
+        let seeded = seed_archive(&conn);
+        conn.execute_batch(
+            "INSERT INTO ladder_crawls (id, platform, queue, phase, tier_floor, started_at, finished_at, stats)
+               VALUES ('c1', 'oc1', 'RANKED_SOLO_5x5', 'done', 'DIAMOND', 1, 2, '{}');
+             INSERT INTO ladder_entries (crawl_id, key_scope, puuid, tier, division, lp, wins, losses)
+               VALUES ('c1', 's', 'made-up-1-01', 'DIAMOND', 'I', 40, 10, 5);
+             INSERT INTO crawl_match_ids (crawl_id, match_id) VALUES ('c1', 'OC1_900000001');
+             INSERT INTO champion_stats (patch, queue_id, champion_id, position, games, wins, bans)
+               VALUES ('16.14', 420, 1, 'MIDDLE', 2, 1, 0);
+             INSERT INTO champion_matchups (patch, queue_id, position, champion_id, vs_champion_id, games, wins)
+               VALUES ('16.14', 420, 'MIDDLE', 1, 2, 2, 1);
+             INSERT INTO champion_builds (patch, queue_id, champion_id, position, build_hash, items, games, wins)
+               VALUES ('16.14', 420, 1, 'MIDDLE', 'h', '[3157]', 2, 1);",
+        )
+        .expect("ladder and champions");
+        let before = snapshot(&conn, &ARCHIVE_KEPT);
+        (Arc::new(seeded), before)
+    };
+    let db = Db::open(&path, 1).expect("upgrade");
+    let bodies = Arc::clone(&seeded);
+    db.read(move |c| {
+        assert_eq!(snapshot(c, &ARCHIVE_KEPT), before);
+        assert_bodies(c, &bodies);
+        // V0003, V0005, V0019 and V0023 add columns and fill none of them.
+        for (sql, expected, columns) in [
+            (
+                "SELECT game_duration, remake, facts_version, packed_at, offloaded_at FROM matches",
+                3,
+                5,
+            ),
+            ("SELECT cs, gold, damage, vision, tier FROM match_facts", 30, 5),
+            ("SELECT packed_at, offloaded_at FROM timelines", 2, 2),
+        ] {
+            assert_eq!(rows(c, sql), vec![vec![Value::Null; columns]; expected], "{sql}");
+        }
+        assert!(rows(c, "SELECT 1 FROM pragma_foreign_key_list('timelines')").is_empty());
+        assert!(table_ddl(c, "match_facts").trim_end().ends_with("WITHOUT ROWID"));
+        for (table, column) in [
+            ("ladder_crawls", "key_scope"),
+            ("ladder_entries", "league_points"),
+            ("crawl_match_ids", "match_id"),
+            ("champion_stats", "side"),
+            ("champion_matchups", "side"),
+            ("champion_builds", "side"),
+        ] {
+            assert!(table_ddl(c, table).contains(column), "{table} has no {column}");
+            assert_eq!(row_count(c, table), 0, "{table}");
+        }
+        // No slice existed, so no backfill had anything to count.
+        for table in [
+            "analytics_match_totals",
+            "champion_ban_totals",
+            "analytics_unsplit",
+            "champion_stats_totals",
+            "analytics_floor_totals",
+            "champion_ban_floor_totals",
+        ] {
+            assert_eq!(row_count(c, table), 0, "{table}");
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("read");
+
+    // What facts:reextract then does with the stored bodies.
+    let bodies = Arc::clone(&seeded);
+    db.write(move |c| {
+        for m in bodies.iter() {
+            let blob: Vec<u8> =
+                c.query_row("SELECT body_zstd FROM matches WHERE match_id = ?1", [m.id], |r| {
+                    r.get(0)
+                })?;
+            let body = zstd::decode_all(blob.as_slice()).expect("zstd");
+            matches::write_derived(c, m.id, "s", &matches::derive(&body).expect("derive"))?;
+        }
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("re-extract");
+    let mut expected: Vec<Vec<Value>> = seeded
+        .iter()
+        .flat_map(|m| {
+            let facts = facts::extract(&m.body).expect("facts");
+            assert!(facts.iter().any(|f| f.runes.is_some()), "{}", m.id);
+            facts.into_iter().map(|f| stored_fact(m.id, &f))
+        })
+        .collect();
+    // By match id, then puuid: the order the rows are read in.
+    expected.sort_by_key(|r| format!("{:?} {:?}", r[0], r[1]));
+    let got = db
+        .read(|c| {
+            Ok::<_, DbError>(rows(
+                c,
+                "SELECT match_id, puuid, team_id, position, champion_id, win, kills, deaths, assists, items, runes,
+                        summoners, cs, gold, damage, vision, facts_version, tier
+                   FROM match_facts ORDER BY match_id, puuid",
+            ))
+        })
+        .await
+        .expect("facts");
+    assert_eq!(expected.len(), 30);
+    assert_eq!(got, expected);
+    assert!(
+        matches!(&got[0][10], Value::Text(runes) if runes.starts_with('[')),
+        "runes are the positional array: {:?}",
+        got[0][10]
+    );
+}
+
+/// MIG-01: a ladder and its analytics written from V0005, the first schema that
+/// has them in the shape the app wrote, upgrade with every source row kept and
+/// the derived tables holding what V0015 to V0026 define.
+#[tokio::test]
+async fn a_ladder_from_v0005_upgrades_and_keeps_its_rows() {
+    const LADDER_KEPT: [(&str, usize); 6] = [
+        (
+            "SELECT id, key_scope, platform, queue, tier_floor, status, phase, started_at, finished_at,
+                    pages_fetched, entries_seen, players_discovered, backfills_enqueued, match_ids_seen,
+                    matches_queued, legs_failed FROM ladder_crawls ORDER BY id",
+            2,
+        ),
+        (
+            "SELECT key_scope, platform, queue, puuid, tier, division, league_points, wins, losses, veteran,
+                    inactive, fresh_blood, hot_streak, first_seen_crawl_id, last_seen_crawl_id, updated_at
+               FROM ladder_entries ORDER BY platform, puuid",
+            3,
+        ),
+        ("SELECT crawl_id, leg, cursor FROM crawl_legs ORDER BY leg", 2),
+        (
+            "SELECT crawl_id, match_id FROM crawl_match_ids ORDER BY match_id",
+            2,
+        ),
+        (
+            "SELECT match_id, team_id, pick_turn, champion_id FROM match_bans ORDER BY match_id, team_id, pick_turn",
+            28,
+        ),
+        (
+            "SELECT match_id, game_duration, remake, facts_version FROM matches ORDER BY match_id",
+            3,
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("riot-proxy.db");
+    let (seeded, archive, ladder) = {
+        let mut conn = Connection::open(&path).expect("open");
+        embedded::migrations::runner()
+            .set_grouped(true)
+            .set_target(refinery::Target::Version(5))
+            .run(&mut conn)
+            .expect("to V0005");
+        let seeded = seed_archive(&conn);
+        for m in &seeded {
+            let extras = facts::extras(&m.body).expect("extras");
+            let meta = matches::extract(&m.body).expect("meta");
+            conn.execute(
+                "UPDATE matches SET game_duration = ?2, remake = ?3, facts_version = 3 WHERE match_id = ?1",
+                params![m.id, meta.game_duration_s, extras.remake],
+            )
+            .expect("remake");
+            facts::write_bans(&conn, m.id, &extras.bans).expect("bans");
+        }
+        conn.execute_batch(
+            "INSERT INTO ladder_crawls (id, key_scope, platform, queue, tier_floor, status, phase, started_at,
+               finished_at, pages_fetched, entries_seen, players_discovered, backfills_enqueued, match_ids_seen,
+               matches_queued, legs_failed) VALUES
+               ('c1', 's', 'oc1', 'RANKED_SOLO_5x5', 'DIAMOND', 'completed', 'archive', 1, 2, 3, 4, 5, 6, 7, 8, 9),
+               ('c2', 's', 'oc1', 'RANKED_SOLO_5x5', 'MASTER', 'running', 'collect', 10, NULL, 1, 2, 1, 0, 2, 0, 0);
+             INSERT INTO ladder_entries (key_scope, platform, queue, puuid, tier, division, league_points, wins,
+               losses, veteran, inactive, fresh_blood, hot_streak, first_seen_crawl_id, last_seen_crawl_id,
+               updated_at) VALUES
+               ('s', 'oc1', 'RANKED_SOLO_5x5', 'made-up-1-01', 'MASTER', 'I', 120, 50, 40, 1, 0, 0, 1, 'c1', 'c2', 11),
+               ('s', 'oc1', 'RANKED_SOLO_5x5', 'made-up-2-01', 'DIAMOND', 'II', 20, 10, 9, 0, 1, 1, 0, 'c1', 'c1', 12),
+               ('s', 'kr', 'RANKED_SOLO_5x5', 'made-up-3-01', 'GOLD', 'IV', 0, 1, 2, 0, 0, 0, 0, 'c0', 'c0', 13);
+             INSERT INTO crawl_legs (crawl_id, leg, cursor) VALUES
+               ('c2', 'ladder:collect:0', NULL), ('c2', 'ladder:walk:DIAMOND:I', 3);
+             INSERT INTO crawl_match_ids (crawl_id, match_id) VALUES
+               ('c2', 'OC1_900000001'), ('c2', 'OC1_900000002');
+             INSERT INTO analytics_slices (key_scope, platform, queue, tier, patch, remake, matches, computed_at)
+               VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', 'MASTER', '16.14', 0, 1, 5000),
+                      ('s', 'oc1', 'RANKED_SOLO_5x5', 'MASTER', '16.19', 0, 1, 5000),
+                      ('s', 'oc1', 'RANKED_SOLO_5x5', 'DIAMOND', '16.19', 0, 1, 5000),
+                      ('s', 'kr', 'RANKED_SOLO_5x5', 'MASTER', '16.19', 1, 1, 5000);
+             INSERT INTO champion_stats (key_scope, platform, queue, tier, patch, champion_id, role, remake, games,
+               wins, matches_picked, stated_games, kills, deaths, assists, cs, gold, damage, vision, duration_s,
+               computed_at) VALUES
+               ('s', 'oc1', 'RANKED_SOLO_5x5', 'MASTER', '16.19', 1, 'MIDDLE', 0, 3, 2, 3, 3, 1, 2, 3, 4, 5, 6, 7, 8, 5000),
+               ('s', 'oc1', 'RANKED_SOLO_5x5', 'DIAMOND', '16.19', 1, 'MIDDLE', 0, 2, 1, 2, 2, 10, 20, 30, 40, 50, 60,
+                70, 80, 4000);
+             INSERT INTO champion_bans (key_scope, platform, queue, tier, patch, champion_id, remake, bans, computed_at)
+               VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', 'MASTER', '16.19', 555, 0, 1, 5000);
+             INSERT INTO champion_matchups (key_scope, platform, queue, patch, champion_id, role, opponent_id, remake,
+               games, wins, computed_at) VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', '16.19', 1, 'MIDDLE', 2, 0, 3, 2, 5000);
+             INSERT INTO champion_items (key_scope, platform, queue, patch, champion_id, role, item_id, remake,
+               games, wins, computed_at) VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', '16.19', 1, 'MIDDLE', 3157, 0, 3, 2, 5000);
+             INSERT INTO champion_runes (key_scope, platform, queue, patch, champion_id, role, keystone_id,
+               sub_style_id, remake, games, wins, computed_at)
+               VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', '16.19', 1, 'MIDDLE', 8112, 8300, 0, 3, 2, 5000);
+             INSERT INTO champion_spells (key_scope, platform, queue, patch, champion_id, role, spell_a, spell_b,
+               remake, games, wins, computed_at)
+               VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', '16.19', 1, 'MIDDLE', 4, 14, 0, 3, 2, 5000);",
+        )
+        .expect("ladder and analytics");
+        embedded::migrations::runner()
+            .set_grouped(true)
+            .set_target(refinery::Target::Version(18))
+            .run(&mut conn)
+            .expect("to V0018");
+        // Match 1: one MASTER, one UNKNOWN, one participant unstamped, the rest
+        // DIAMOND. Match 2 all EMERALD, the remake all GOLD.
+        conn.execute_batch(
+            "INSERT INTO match_tiers (match_id, key_scope, puuid, platform, queue, tier, stamped_at)
+             SELECT match_id, key_scope, puuid,
+                    CASE WHEN match_id LIKE 'KR%' THEN 'kr' ELSE 'oc1' END, 'RANKED_SOLO_5x5',
+                    CASE WHEN puuid = 'made-up-1-01' THEN 'MASTER' WHEN puuid = 'made-up-1-09' THEN 'UNKNOWN'
+                         WHEN match_id = 'OC1_900000001' THEN 'DIAMOND' WHEN match_id = 'OC1_900000002' THEN 'EMERALD'
+                         ELSE 'GOLD' END,
+                    6000
+               FROM match_facts WHERE puuid <> 'made-up-1-10';
+             INSERT INTO champion_builds (key_scope, platform, queue, patch, champion_id, role, remake, core, tier,
+               side, games, wins, computed_at)
+               VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', '16.19', 1, 'MIDDLE', 0, '[6655,3157]', 'MASTER', 'blue', 2, 1, 5000);
+             INSERT INTO champion_build_parts (key_scope, platform, queue, patch, champion_id, role, remake, core,
+               part, value, tier, side, games, wins, computed_at)
+               VALUES ('s', 'oc1', 'RANKED_SOLO_5x5', '16.19', 1, 'MIDDLE', 0, '[6655,3157]', 'boots', '3020',
+                       'MASTER', 'blue', 2, 1, 5000);",
+        )
+        .expect("stamps and builds");
+        let archive = snapshot(&conn, &ARCHIVE_KEPT);
+        let ladder = snapshot(&conn, &LADDER_KEPT);
+        (seeded, archive, ladder)
+    };
+    let db = Db::open(&path, 1).expect("upgrade");
+    assert!(!names(&db, "table").await.contains(&"match_tiers".to_string()));
+    db.read(move |c| {
+        assert_eq!(snapshot(c, &ARCHIVE_KEPT), archive);
+        assert_eq!(snapshot(c, &LADDER_KEPT), ladder);
+        assert_bodies(c, &seeded);
+        // The columns V0008, V0030 and V0032 added, at their defaults.
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', id, coalesce(apex_capped, 'NULL'), players_skipped, matches_skipped,
+                        coalesce(match_limit, 'NULL')) FROM ladder_crawls ORDER BY id"
+            ),
+            ["c1 NULL 0 0 NULL", "c2 NULL 0 0 NULL"]
+        );
+        assert_eq!(
+            rows(c, "SELECT collected_games, collected_at FROM ladder_entries"),
+            vec![vec![Value::Null; 2]; 3]
+        );
+        // V0019: the stamps are on the facts.
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', match_id, coalesce(tier, 'NULL'), count(*)) FROM match_facts
+                  GROUP BY match_id, tier ORDER BY match_id, tier"
+            ),
+            [
+                "KR_900000003 GOLD 10",
+                "OC1_900000001 NULL 1",
+                "OC1_900000001 DIAMOND 7",
+                "OC1_900000001 MASTER 1",
+                "OC1_900000001 UNKNOWN 1",
+                "OC1_900000002 EMERALD 10",
+            ]
+        );
+        // V0015: each match once, at the slice's recompute time.
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', platform, patch, remake, matches, computed_at) FROM analytics_match_totals
+                  ORDER BY platform, patch"
+            ),
+            ["kr 16.19 1 1 5000", "oc1 16.14 0 1 5000", "oc1 16.19 0 1 5000"]
+        );
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', platform, patch, remake, group_concat(champion_id, ','), sum(bans),
+                        min(computed_at), max(computed_at))
+                   FROM (SELECT * FROM champion_ban_totals ORDER BY platform, patch, champion_id)
+                  GROUP BY platform, patch, remake ORDER BY platform, patch"
+            ),
+            [
+                "kr 16.19 1 61,72,107,120,143,157,163,202 8 5000 5000",
+                "oc1 16.14 0 56,82,107,119,122,421,555,777,805,950 10 5000 5000",
+                "oc1 16.19 0 7,17,25,56,64,78,555,876,893 9 5000 5000",
+            ]
+        );
+        // V0017: nothing to split from, and the ladder is listed for a rebuild.
+        for table in [
+            "champion_stats",
+            "champion_matchups",
+            "champion_items",
+            "champion_runes",
+            "champion_spells",
+        ] {
+            let tier = if table == "champion_stats" { "''" } else { "tier" };
+            assert_eq!(
+                texts(c, &format!("SELECT DISTINCT concat_ws('/', {tier}, side) FROM {table}")),
+                ["/"],
+                "{table}"
+            );
+        }
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', key_scope, platform, queue) FROM analytics_unsplit"
+            ),
+            ["s oc1 RANKED_SOLO_5x5"]
+        );
+        // V0020 and V0021: WITHOUT ROWID, every row kept.
+        for (table, expected) in [
+            ("match_facts", 30),
+            ("match_bans", 28),
+            ("analytics_slices", 4),
+            ("champion_stats", 2),
+            ("champion_bans", 1),
+            ("champion_matchups", 1),
+            ("champion_items", 1),
+            ("champion_runes", 1),
+            ("champion_spells", 1),
+            ("champion_builds", 1),
+            ("champion_build_parts", 1),
+        ] {
+            assert!(table_ddl(c, table).trim_end().ends_with("WITHOUT ROWID"), "{table}");
+            assert_eq!(row_count(c, table), expected, "{table}");
+        }
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', tier, games, wins, matches_picked, stated_games, kills, deaths, assists, cs,
+                        gold, damage, vision, duration_s, computed_at) FROM champion_stats ORDER BY tier"
+            ),
+            [
+                "DIAMOND 2 1 2 2 10 20 30 40 50 60 70 80 4000",
+                "MASTER 3 2 3 3 1 2 3 4 5 6 7 8 5000",
+            ]
+        );
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', core, part, value, games, wins, computed_at) FROM champion_build_parts"
+            ),
+            ["[6655,3157] boots 3020 2 1 5000"]
+        );
+        // V0025: summed over tier.
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', platform, patch, champion_id, games, wins, matches_picked, stated_games, kills,
+                        deaths, assists, cs, gold, damage, vision, duration_s, computed_at) FROM champion_stats_totals"
+            ),
+            ["oc1 16.19 1 5 3 5 5 11 22 33 44 55 66 77 88 5000"]
+        );
+        // V0026: a match once in each floor up to its best stamped player:
+        // MASTER, EMERALD and GOLD.
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', platform, patch, remake, group_concat(floor_tier, ','), sum(matches),
+                        max(matches))
+                   FROM (SELECT * FROM analytics_floor_totals ORDER BY platform, patch, floor_tier)
+                  GROUP BY platform, patch, remake ORDER BY platform, patch"
+            ),
+            [
+                "kr 16.19 1 BRONZE,GOLD,IRON,SILVER 4 1",
+                "oc1 16.14 0 BRONZE,DIAMOND,EMERALD,GOLD,IRON,MASTER,PLATINUM,SILVER 8 1",
+                "oc1 16.19 0 BRONZE,EMERALD,GOLD,IRON,PLATINUM,SILVER 6 1",
+            ]
+        );
+        assert_eq!(
+            texts(
+                c,
+                "SELECT concat_ws(' ', platform, patch, floors, count(*), min(bans), max(bans))
+                   FROM (SELECT platform, patch, champion_id, count(*) AS floors, min(bans) AS bans
+                           FROM champion_ban_floor_totals GROUP BY platform, patch, champion_id)
+                  GROUP BY platform, patch, floors ORDER BY platform, patch"
+            ),
+            ["kr 16.19 4 8 1 1", "oc1 16.14 8 10 1 1", "oc1 16.19 6 9 1 1"]
+        );
+        Ok::<_, DbError>(())
+    })
+    .await
+    .expect("read");
 }
