@@ -704,6 +704,12 @@ Owner decisions (2026-11-17, the reviews of #280 to #283; the rows below cite ea
 
 Then a release (owner) after SITE-14, and the site gets a recording from `STATUS_RECORDINGS_DIR`.
 
+### Post-release — MIG: migration safety (owner request 2026-12-28)
+
+| ID | Task | Files | Tests | Accept | Docs |
+|---|---|---|---|---|---|
+| MIG-01 | **The database migration rule and tests that guard shipped migrations.** CLAUDE.md "Database migrations"; `docs/REVIEW_RULES.md`; saved refinery checksums and a test that fails on an edited, renamed, removed or lower-numbered migration; upgrade tests with realistic rows from V0001, V0002 and V0005. Tests and docs only | `CLAUDE.md`, `docs/REVIEW_RULES.md`, `src/db/migration-checksums.txt`, `src/db/tests.rs` | one case per problem kind; the three upgrade tests | editing a shipped migration or adding a V0031 fails with the message saying what to do | adding-a-migration; data/migrations; ADR-227 |
+
 ## 3. Parallelism and ordering
 
 Strict order within a phase unless `[parallel-ok]`. Phases are sequential except:
@@ -860,9 +866,9 @@ Paste this as the first message in the new repo's Claude Code session after boot
 
 ## 6. Owner checklist (things only you can do)
 
-- [ ] Confirm the v1 reference repo URL (`ninja-recorder-deprecated` is what you gave me — double-check it isn't the recorder repo).
-- [ ] Put a **development** Riot key in `.env` for P1-05 / P3-06 recording; never the production key.
+- [x] ~~Confirm the v1 reference repo URL (`ninja-recorder-deprecated` is what you gave me — double-check it isn't the recorder repo).~~ done (owner, 2026-12-26).
+- [x] ~~Put a **development** Riot key in `.env` for P1-05 / P3-06 recording; never the production key.~~ done (owner, 2026-12-26).
 - [ ] Add `RIOT_API_KEY` (dev) as a GitHub Actions secret only if you want the ignored live tests in CI — not required.
 - [x] ~~Review the P5-04 composite snapshot and the P8-01 skipped-test ADRs personally.~~ The P5-04 snapshots were reviewed by the owner (#43). P8-01 skipped no test: all 29 run in mock mode (ADR-059).
 - [x] ~~Test P8-03 built-in TLS on a real domain.~~ Not needed: built-in TLS was removed (RC-03, ADR-067).
-- [ ] Sign off `docs/CUTOVER.md` before decommissioning v1.
+- [x] ~~Sign off `docs/CUTOVER.md` before decommissioning v1.~~ done (owner, 2026-12-26).

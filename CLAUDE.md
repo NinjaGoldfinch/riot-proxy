@@ -46,6 +46,17 @@ just acceptance # start server + wiremock, run acceptance/
 - No blocking calls in async fns — SQLite goes through `Db::write` / `Db::read`.
 - Prefer `?` + `thiserror` over `unwrap`/`expect` (clippy warns on both).
 
+## Database migrations
+
+**Any old backup must still upgrade, and going back means restoring the copy made before the migration.** So:
+
+- Only append migrations. Never change one that has shipped.
+- Only add in the release that introduces a change. When a new column replaces an old one, keep writing the old one in that release too.
+- Switch to writing only the new column in a later release. Remove the old one in a release after that, once nothing reads or writes it.
+- If a change can't follow this, say why in the plan and stop for approval.
+
+A column that replaces nothing can be added and used in the same release.
+
 ## Phase gates
 
 After a phase's exit check passes: paste the result into `PROGRESS.md`, tag `phase-P<n>`, and **pause for owner review** before the next phase.

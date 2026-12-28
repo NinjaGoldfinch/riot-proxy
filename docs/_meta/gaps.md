@@ -2,7 +2,7 @@
 
 Every `> **TODO (unverified):**` marker in this documentation set, collected in one place and ordered by how much it matters, with the file and line it lives on and a suggested way to close it. Regenerate the raw list with `python3 docs/_meta/tools/gaps.py` (only the blockquote form counts; prose that mentions the phrase does not).
 
-Counts on 2026-11-03: 47 markers across 27 files.
+Counts on 2026-12-28: 45 markers across 27 files.
 
 ## 1. Production state that lives only on the box
 
@@ -26,7 +26,7 @@ These matter most: the docs describe production from the design record and dated
 | `deployment/capacity.md:26`, `:52` | The proxy's RSS and CPU or PSI readings on the 6-vCPU host; only 2-vCPU figures exist | Read ninja-monitor's local API once under load; add a dated row |
 | `deployment/capacity.md:101`, `operations/runbook.md:128` | Whether Onidel counts ingress against the 6 TB; the site's traffic; how outbound traffic is measured on the box (nothing in the repo does) | Onidel console or `vnstat`; record the method in the runbook |
 | `operations/performance.md:36` | Production `/champions` latency after PERF-03 (PROGRESS says done without a number) | One timed curl on the box |
-| `data/migrations.md:71` | Production timings for V0026 and V0027 | From the deploy journal |
+| `data/migrations.md:77` | Production timings for V0026 and V0027 | From the deploy journal |
 | `deployment/capacity.md:52` | CPU utilisation or pressure-stall (PSI) readings on `ngf-prod-syd1` after the move; only the pre-move 2-vCPU figures are recorded | `uptime`, `cat /proc/pressure/cpu` and `/v1/admin/stats` over a busy hour, noted in `capacity.md` with the date |
 
 ## 3. Behaviour not pinned down in code or tests
@@ -35,7 +35,6 @@ These matter most: the docs describe production from the design record and dated
 |---|---|---|
 | `integration/object-storage.md:186` | OBJ-06 (orphan-pack sweep, compaction, `ARCHIVE_COMPACT_BELOW`) is designed but not implemented; an orphan pack from a crash mid-offload stays in the bucket | Build OBJ-06, or document the manual sweep |
 | `integration/object-storage.md:156` | `object_store`'s effective timeouts and retry count (crate defaults; nothing set in `src/archive/objects.rs`) | Read the pinned crate's defaults or set them explicitly |
-| `data/migrations.md:14`, `workflows/adding-a-migration.md:18` | What refinery 0.9 does when an applied migration file's checksum changes | Same test; or add a CI guard that migrations never change |
 | `operations/runbook.md:54` | Whether `match_facts` under an old key scope are ever re-derived after a Riot-key rotation (`facts:reextract` selects on `facts_version` only) | Decide and document a rotation procedure; probably a task |
 | `operations/runbook.md:113` | What the hourly `rclone sync` does when the Onidel source is unreachable (can it delete from R2?) | Read rclone's sync semantics for a listing failure; add `--max-delete` or a check to the unit |
 | `api/endpoints.md:110`, `api/errors.md:96` | The exact response when a body exceeds the 1 MiB limit (axum's rejection, outside the envelope) | One test in `tests/http.rs` |
@@ -49,7 +48,7 @@ These matter most: the docs describe production from the design record and dated
 |---|---|---|
 | `api/endpoints-riot-lol.md:38` | `GET /v1/riot/accounts/region/by-puuid/{puuid}` has no typed 200 body in the OpenAPI document | Add `AccountRegionDTO` to `RIOT_BODIES` in `src/routes/docs.rs` |
 | `api/endpoints-admin.md:89`, `:101` | Field names of the job activity views, `stats::Snapshot` and `jobs::timelines::Progress` are given by schema reference only | Read `src/jobs/activity.rs`, `src/stats.rs`, `src/jobs/timelines.rs`; or point readers at `components.schemas` in `openapi.json` |
-| `workflows/adding-an-endpoint.md:9`, `workflows/adding-a-riot-call.md:107`, `workflows/adding-a-job.md:154`, `workflows/adding-a-migration.md:109` | The worked examples use a hypothetical clash-v1 endpoint whose path, TTL and fields were not checked against the portal | Keep them labelled hypothetical, or replace with a real past change (for example ADR-095's `league.expEntries`) |
+| `workflows/adding-an-endpoint.md:9`, `workflows/adding-a-riot-call.md:107`, `workflows/adding-a-job.md:154`, `workflows/adding-a-migration.md:125` | The worked examples use a hypothetical clash-v1 endpoint whose path, TTL and fields were not checked against the portal | Keep them labelled hypothetical, or replace with a real past change (for example ADR-095's `league.expEntries`) |
 | `workflows/development-setup.md:203` | The first-run output of a release binary built without `dev-cli` was not captured | Run a release asset once |
 | `reference/dependencies.md:65` | The Node package lists for `tests/dom` and `acceptance` | Read the two lockfiles if wanted |
 | `reference/riot-api-usage.md:100` | The repo calls the production host's key "the production key" while ADRs describe a personal key's limits; whether a Riot production key exists | Owner statement (session notes say: no production key yet) |
@@ -77,4 +76,4 @@ Found while writing; not gaps in these docs but worth a fix in the repository.
 
 ---
 **Sources:** every `TODO (unverified)` marker under `docs/` on 2026-10-19; `docs/_meta/scratch/*.md` "design vs code" sections
-**Last verified:** 2026-11-21 against commit `5655af7`
+**Last verified:** 2026-12-28 against commit `86b31af`

@@ -1,0 +1,39 @@
+# One line per migration on main: `V<nnnn>__<name> <checksum>`, ascending. The
+# checksum is refinery's own, the value it writes to refinery_schema_history.
+# Lines are only ever appended: a line on main is never changed or removed
+# (CLAUDE.md, Database migrations). The test
+# shipped_migrations_match_their_saved_checksums (src/db/tests.rs) prints the
+# line to append for a new migration.
+V0001__init 7069365691927818532
+V0002__archive 6979500927694735468
+V0003__cs_and_duration 15391445501815426652
+V0004__ladder 1871331148849795305
+V0005__analytics 111948114341116814
+V0006__analytics_runs 16317773581285240500
+V0007__job_lane 5645365875252729805
+V0008__apex_capped 2104096171939570460
+V0009__cache_fetched_at 455131634948634851
+V0010__player_ranks 2370360070524558798
+V0011__rank_lookups 1975790774276638004
+V0012__match_builds 11951381829146671407
+V0013__timelines_standalone 2422447506886992517
+V0014__champion_builds 3758428801126113653
+V0015__analytics_totals 13077210134932570568
+V0016__match_tiers 5923575363429531319
+V0017__tier_side_keys 12191768120514687704
+V0018__timeline_gaps 13066088357406686576
+V0019__tier_on_facts 16736801242579759299
+V0020__without_rowid_derived 5844014802900896683
+V0021__facts_without_rowid 11100868454860978328
+V0022__jobs_state_kind 9627563171820768755
+V0023__body_packs 3281053768712734111
+V0024__matches_archived 10205567538218116242
+V0025__champion_stats_totals 4889126138664020658
+V0026__floor_totals 231463845569447202
+V0027__matchup_builds 9571201748540825863
+V0028__jobs_crawl_matches 13917523689713397085
+V0029__analytics_counted 15070593851886469957
+V0030__collect_cursor 14303529174190578485
+V0032__crawl_match_limit 2555211315512097382
+V0033__tiers_sweep 1812110494451173217
+V0034__platform_status 16527235031187347371

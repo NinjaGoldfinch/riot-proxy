@@ -475,6 +475,10 @@ The site asked for RP-1 to RP-5 (`docs/notes/status-card.md` there); the owner a
 - [x] SITE-21 the showcase's free rotation reads Riot's `sr`: Riot's body as recorded on production 2026-11-20 is `{"sr":[…],"newplayer":[…]}`, not v1's `freeChampionIds`, so the card read nothing and showed *No rotation published.*; v1's field kept as a fallback; the DOM fake and the acceptance mock answer Riot's shape (owner request 2026-11-21; #293, `fix/SITE-21-showcase-rotation`; ADR-217 amended)
 - [x] SITE-20 the SITE (2) spec corrected after its review: the platform triage, the poller-off answer, skips and staleness, SITE-16 made buildable; SITE-15's rewrite waits for the owner, the stacked-task rule (review of #280; #291, `docs/SITE-20-site2-spec-review`; ADR-217 amended)
 
+## MIG — migration safety (owner request 2026-12-28)
+
+- [x] MIG-01 The database migration rule (CLAUDE.md, `docs/REVIEW_RULES.md`), saved migration checksums with their test, and upgrade tests with realistic rows (PR number set at merge, ADR-227)
+
 ## Owner review at the P0 gate — resolved 2026-09-24 (ADR-014)
 - CORS deferred (off, as v1). License MIT. New metrics use design names without the `proxy_` prefix. Bootstrap-to-stderr and the `NODE_ENV` fallback are confirmed.
 
